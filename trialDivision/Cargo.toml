@@ -4,3 +4,6 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+num-bigint = "0.4.6"
+num-integer = "0.1"
+num-traits = "0.2"
