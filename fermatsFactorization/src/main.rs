@@ -1,27 +1,10 @@
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
 use std::str::FromStr;
-
-fn integer_sqrt(n: &BigUint) -> BigUint {
-    // Implement integer square root using the Newton-Raphson method or binary search
-    if *n == BigUint::zero() || *n == BigUint::one() {
-        return n.clone();
-    }
-
-    let two = BigUint::from(2u8);
-    let mut x0 = n.clone();
-    let mut x1 = (n / &two) + &two;
-
-    while x1 < x0 {
-        x0 = x1.clone();
-        x1 = (&x1 + n / &x1) / &two;
-    }
-
-    x0
-}
+use std::time::Instant;
 
 fn fermat_factorization(n: BigUint) -> BigUint {
-    let mut x = integer_sqrt(&n);
+    let mut x = n.sqrt();
     if &x * &x < n {
         x += BigUint::one();
     }
@@ -37,7 +20,7 @@ fn fermat_factorization(n: BigUint) -> BigUint {
             continue;
         }
 
-        let y = integer_sqrt(&y2);
+        let y = y2.sqrt();
 
         if &y * &y == y2 {
             let factor1 = &x + &y;
@@ -59,9 +42,12 @@ fn main() {
     let n1 = BigUint::from_str("12345678901234567891").unwrap();
     let n2 = BigUint::from_str("12345678910987654321").unwrap();
     let n = &n1 * &n2;
-
+    
+    let start = Instant::now();
     let factor1 = fermat_factorization(n.clone());
+    let duration = start.elapsed();
     let factor2 = &n / &factor1;
 
     println!("Factors are: {} and {}", factor1, factor2);
+    println!("Factors found in {:?}", duration);
 }
