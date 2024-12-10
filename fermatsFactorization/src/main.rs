@@ -13,8 +13,6 @@ fn fermat_factorization(n: BigUint) -> BigUint {
     loop {
         y2 = &x * &x - &n;
 
-        // println!("x = {x} and y^2 = {y2}");
-
         if y2 < BigUint::zero() {
             x += BigUint::one();
             continue;
@@ -39,10 +37,12 @@ fn fermat_factorization(n: BigUint) -> BigUint {
 }
 
 fn main() {
-    let n1 = BigUint::from_str("12345678901234567891").unwrap();
-    let n2 = BigUint::from_str("12345678910987654321").unwrap();
-    let n = &n1 * &n2;
+    // let n1 = BigUint::from_str("100003").unwrap();
+    // let n2 = BigUint::from_str("99999999977").unwrap();
+    let n = BigUint::from_str("59514475383601324769").unwrap(); // &n1 * &n2;
     
+    println!("Factoring number {}", n);
+
     let start = Instant::now();
     let factor1 = fermat_factorization(n.clone());
     let duration = start.elapsed();
