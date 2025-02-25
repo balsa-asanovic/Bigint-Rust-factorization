@@ -1,6 +1,5 @@
 use num_bigint::{BigInt, ToBigInt};
-use num_prime::factor;
-use num_traits::{One, Zero};
+use num_traits::{One, Zero, ToPrimitive};
 use num_prime::nt_funcs::is_prime;
 use num_integer::Integer;
 use std::collections::{BTreeSet, HashSet};
@@ -9,6 +8,8 @@ use std::io::{self, BufWriter, BufReader, Write, BufRead};
 use bitvec::prelude::*;
 use std::time::Instant;
 use std::arch::x86_64::*;
+use num_integer::Roots;
+use rand::Rng;
 
 fn integer_sqrt(n: &BigInt) -> BigInt {
     if *n <= BigInt::zero() {
@@ -349,6 +350,60 @@ fn calculate_threshold(factor_base: &[i32], n: &BigInt) -> f64 {
     
     // Set threshold slightly higher than this sum
     sum * 1.1 // Add 10% margin
+}
+
+/// Computing the first polynomial for the
+/// Self-Initialising Quadratic Sieve
+fn siqs_first_poly(n: &BigInt, m: i32, factor_base: &Vec<i32>) {
+
+    let mut p_min_i = -1;
+    let mut p_max_i = -1;
+
+    for (i, &p) in factor_base.iter().enumerate() {
+        if p_min_i == -1 && p >= 400 {
+            p_min_i = i as i32;
+        }
+        if p_max_i == -1 && p > 4000 {
+            p_max_i = (i - 1) as i32;
+            break;
+        }
+    }
+
+    // target values for coefficient a
+    let target = ((2 * n) as BigInt).sqrt() / m;
+    let target1 = &target / ((factor_base[p_min_i as usize] + factor_base[p_max_i as usize]) / 2).sqrt();
+
+    // looking for product of some primes from factor base
+    // so that a is close to target
+    let mut best_q: Vec<i32>;
+    let mut best_a: i32;
+    let mut best_ratio: f64 = -1.0;
+
+    let mut rng = rand::thread_rng();
+    for _ in 0..30 {
+        let mut a = 1;
+        let mut q: Vec<i32> = Vec::new();
+
+        while BigInt::from(a) < target1 {
+            let mut p_i = 0;
+            while p_i == 0 || q.contains(&p_i) {
+                p_i = rng.gen_range(p_min_i..=p_max_i);
+            }
+            let p = factor_base[p_i as usize];
+            a *= p;
+            q.push(p_i);
+        }
+        let ratio: f64 = a as f64 / target.to_f64().unwrap();
+
+        if best_ratio == -1.0 || (ratio >= 0.9 && ratio < best_ratio) || best_ratio < 0.9 && ratio > best_ratio {
+            best_q = q.clone();
+            best_a = a.clone();
+            best_ratio = ratio.clone();
+        }
+    }
+
+    let a = best_a.clone();
+    let q = best_q.clone();
 }
 
 /// Main sieving function:
