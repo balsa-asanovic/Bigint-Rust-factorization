@@ -1,10 +1,14 @@
 use num_bigint::{BigInt, ToBigInt};
+use num_prime::factor;
 use num_traits::{One, Zero};
 use num_prime::nt_funcs::is_prime;
-use num_integer::{sqrt, Integer};
+use num_integer::Integer;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::io::{self, BufWriter, BufReader, Write, BufRead};
 use bitvec::prelude::*;
+use std::time::Instant;
+use std::arch::x86_64::*;
 
 fn integer_sqrt(n: &BigInt) -> BigInt {
     if *n <= BigInt::zero() {
@@ -170,6 +174,19 @@ fn mod_exp(base: i32, exp: i32, p: i32) -> i32 {
         e >>= 1;
     }
     result as i32
+}
+
+/// Evaluate polynomial value using Horner's method
+/// https://en.wikipedia.org/wiki/Horner%27s_method
+fn eval_poly(coeff: Vec<i32>, x: i32) -> BigInt {
+    let mut result = BigInt::zero();
+
+    for &c in coeff.iter() {
+        result *= x;
+        result += c;
+    }
+
+    return result;
 }
 
 /// Compute modular square roots of n modulo p (p is a i32 prime).
@@ -338,7 +355,7 @@ fn calculate_threshold(factor_base: &[i32], n: &BigInt) -> f64 {
 /// n: The large integer to factor.
 /// factor_base: The primes to be used in the sieve.
 /// range: How far from sqrt(n) we sieve on each side.
-fn sieve_segment(n: &BigInt, factor_base: &[i32], range: i32) -> (Vec<(BigInt, BigInt)>, Vec<BitVec<u64>>) {
+fn sieve_segment(n: &BigInt, factor_base: &[i32], range: i32) -> (Vec<(BigInt, BigInt, Vec<u8>)>, Vec<BitVec<u64>>, Vec<BTreeSet<usize>>) {
     let sqrt_n = integer_sqrt(n);
     println!("sqrt_n = {}", sqrt_n);
 
@@ -352,92 +369,113 @@ fn sieve_segment(n: &BigInt, factor_base: &[i32], range: i32) -> (Vec<(BigInt, B
     let mut all_smooth = Vec::new();
     // let mut exponent_matrix: Vec<Vec<u8>> = Vec::new();
     let mut exponent_matrix_bit: Vec<BitVec<u64>> = Vec::new();
+    let mut csr_matrix: Vec<BTreeSet<usize>> = Vec::new();
+
+    let mut values = vec![(BigInt::zero(), BigInt::zero(), false); segment_size as usize];
+    let mut values_copy = vec![BigInt::zero(); segment_size as usize];
+    
+    let mut full_exponent_matrix_segment: Vec<Vec<u8>> = vec![
+        vec![0; factor_base.len()];
+        segment_size as usize
+    ];
+
+    let mut seg_start = &sqrt_n - (range / 2).to_bigint().unwrap();
+    let mut seg_end = &seg_start + segment_size.to_bigint().unwrap();
     
     for segment in 0..num_segments {
-        let seg_start = &sqrt_n + (segment * segment_size).to_bigint().unwrap()
-                         - (range / 2).to_bigint().unwrap();
-        let seg_end = if segment == num_segments - 1 {
-            &sqrt_n + (range / 2)
-        } else {
-            seg_start.clone() + segment_size.to_bigint().unwrap()
-        };
-
-        if segment % 100 == 0 {
-            println!("Processing segment {} of {}", segment + 1, num_segments);
-        }
-        
         let length = segment_size as usize;
-        let mut values = Vec::with_capacity(length);
-        let mut values_copy = Vec::with_capacity(length);
 
-        // let mut exponent_matrix_segment = vec![vec![0u8; factor_base.len()]; length];
         let mut exponent_matrix_segment_bit: Vec<BitVec<u64>> = vec![
             BitVec::repeat(false, factor_base.len());
-            length
+            length as usize
         ];
-        
-        // Initialize sieve array
-        for i in 0..length {
-            let x = &seg_start + i.to_bigint().unwrap();
-            let x2 = &x * &x;
-            let val = if &x2 >= n {
-                &x2 - n
-            } else {
-                n - &x2
-            };
-
-            values.push((x.clone(), val.clone()));
-            values_copy.push(val.clone());
-        }
+        let mut csr_matrix_segment: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); length];
 
         // Sieve with factor base
-        let mut sieve_hits = 0;
         for (j, &p) in factor_base.iter().enumerate() {
             let solutions = modular_sqrt(n, p);
             for x0 in solutions {
                 if let Some(offset) = align_position(x0, p, &seg_start, &seg_end) {
                     let mut pos = offset;
                     while pos < length {
+                        if !values[pos].2 {
+                            let x = &seg_start + pos;
+                            let x2 = &x * &x;
+                            let val = if &x2 >= n {
+                                &x2 - n
+                            } else {
+                                n - &x2
+                            };
+                            values[pos] = (x, val.clone(), true);
+                            values_copy[pos] = val;
+                            
+                            // full_exponent_matrix_segment[pos] = vec![0; factor_base.len()];
+                            unsafe {
+                                std::ptr::write_bytes(
+                                    full_exponent_matrix_segment[pos].as_mut_ptr(),
+                                    0,
+                                    full_exponent_matrix_segment[pos].len()
+                                );
+                            }
+                        }
+
                         while &values_copy[pos] % &p == BigInt::zero() {
-                            // exponent_matrix_segment[pos][j] ^= 1;
                             let current_value = exponent_matrix_segment_bit[pos][j];
                             exponent_matrix_segment_bit[pos].set(j, !current_value);
+                            full_exponent_matrix_segment[pos][j] += 1;
                             values_copy[pos] /= p;
                         }
-                        sieve_hits += 1;
+                        if exponent_matrix_segment_bit[pos][j] {
+                            csr_matrix_segment[pos].insert(j);
+                        }
                         pos += p as usize;
                     }
                 }
             }
         }
-
-        // println!("Total sieve hits: {}", sieve_hits);
         
         // Dynamic threshold calculation based on factor base size
-        let expected_relations = (factor_base.len() as f64 * 1.1).ceil() as usize;
+        let mut expected_relations = factor_base.len() + 100;
+        while expected_relations % 256 != 0 {
+            expected_relations += 1;
+        }
 
         // Check candidates for smooth numbers
         let mut k = 0;
-        for l in values_copy {
-            if l == BigInt::one() {
-                let (x, val) = &values[k];
-                all_smooth.push((x.clone(), val.clone()));
-                // exponent_matrix.push(exponent_matrix_segment[k].clone());
+        for u in 0..values_copy.len() {
+            if values_copy[u] == BigInt::one() && values[u].2 {
+                let (x, val, _) = &values[k];
+                all_smooth.push((x.clone(), val.clone(), full_exponent_matrix_segment[k].clone()));
                 exponent_matrix_bit.push(exponent_matrix_segment_bit[k].clone());
+                csr_matrix.push(csr_matrix_segment[k].clone());
+
                 // Early exit if we have enough relations
                 if all_smooth.len() >= expected_relations {
                     println!("Found sufficient relations: {}", all_smooth.len());
-                    return (all_smooth, exponent_matrix_bit);
+                    return (all_smooth, exponent_matrix_bit, csr_matrix);
                 }
             }
+
+            values[u].2 = false;
             k += 1;
         }
+
         if segment % 100 == 0 {
-            println!("Currently at {} smooth numbers", all_smooth.len());
+            println!("Segment start {}, segment end {}", seg_start, seg_end);
+            println!("x = {}; f(x) = {}", values[0].0, values[0].1);
+            println!("Currently at {} smooth numbers, segment {} of total {} segments", all_smooth.len(), segment, num_segments);
+            println!();
+        }
+
+        seg_start += segment_size;
+        if segment == num_segments - 2 {
+            seg_end = &sqrt_n + (range / 2);
+        } else {
+            seg_end += segment_size;
         }
     }
     
-    (all_smooth, exponent_matrix_bit)
+    (all_smooth, exponent_matrix_bit, csr_matrix)
 }
 
 fn _find_smooth_numbers(factor_base: &[i32], smooth_candidates: Vec<(BigInt, BigInt)>) -> Vec<(BigInt, BigInt)> {
@@ -546,88 +584,527 @@ fn fast_gaussian_elimination_mod2(matrix: &mut Vec<Vec<u8>>) -> Vec<Vec<usize>> 
     solution_vectors
 }
 
-fn fast_gaussian_elimination_mod2_bitmode(matrix: &mut Vec<BitVec<u64>>) -> Vec<Vec<usize>> {
+unsafe fn xor_rows_avx2(target: &mut BitVec<u64>, source: &BitVec<u64>) {
+    let len = target.len();
+    
+
+    let chunks = len / 256;
+    // let remainder = len % 256;
+
+    for i in 0..chunks {
+        // Load 256 bits (4 x u64) from each slice.
+        let ptr_target = target.as_bitptr().pointer().add(i * 4) as *mut __m256i;
+        let ptr_source = source.as_bitptr().pointer().add(i * 4) as *const __m256i;
+        let a = _mm256_loadu_si256(ptr_target);
+        let b = _mm256_loadu_si256(ptr_source);
+        // Compute the XOR.
+        let r = _mm256_xor_si256(a, b);
+        // Store the result back.
+        _mm256_storeu_si256(ptr_target, r);
+    }
+
+    // Process any leftover u64s that don't make up a full 256-bit chunk.
+    // if remainder > 0 {
+    //     let start = chunks * 4;
+    //     for i in 0..remainder {
+    //         target[start + i] ^= source[start + i];
+    //     }
+    // }
+}
+
+fn fast_gaussian_elimination_mod2_bitmode(matrix: &mut Vec<BitVec<u64>>, smooth_numbers: &[(BigInt, BigInt, Vec<u8>)], factor_base: &Vec<i32>, n: &BigInt, csr_matrix: &Vec<BTreeSet<usize>>) -> Option<(BigInt, BigInt)> {
     let mut marks = vec![false; matrix.len()];
 
     let mut rows = matrix.len();
     let mut cols = matrix[0].len();
+    let mut transpose: Vec<BitVec<u64>> = vec![BitVec::repeat(false, rows); cols];
+
+    // _print_bit_matrix(matrix);
 
     println!("Transposing the matrix");
 
     // Transpose the matrix to allow column operations
-    let mut transpose: Vec<BitVec<u64>> = (0..cols)
-        .map(|j| {
-            let mut col = BitVec::with_capacity(rows);
-            for i in 0..rows {
-                col.push(matrix[i][j]);
-            }
-            col
-        })
-        .collect();
+    for (i, row) in csr_matrix.iter().enumerate() {
+        for &col in row.iter() {
+            transpose[col].set(i, true);
+        }
+    }
 
     rows = cols;
     cols = matrix.len();
 
     println!("Started column operations for Gaussian elimination");
-
+    let start = Instant::now();
     for i in 0..rows {
-        for j in 0..cols {
-            if transpose[i][j] {
-                marks[j] = true;
+        let first_one = transpose[i].leading_zeros();
+        if first_one < cols {
+            marks[first_one] = true;
 
-                for k in (0..i).chain(i + 1..rows) {
-                    if transpose[k][j] {
-                        let row = transpose[i].clone();
-                        transpose[k] ^= &row;
-                    }
+            for k in (0..i).chain(i + 1..rows) {
+                if transpose[k][first_one] {
+                    let row = transpose[i].clone();
+                    // transpose[k] ^= &row;
+                    unsafe { xor_rows_avx2(&mut transpose[k], &row) };
                 }
-                break;
             }
         }
     }
+    let duration = start.elapsed();
+    println!("Column operations done in {:?}", duration);
 
-    let mut solution_vectors: Vec<Vec<usize>> = Vec::new();
+    // println!("Marks {:?}", marks);
+
+    let start1 = Instant::now();
     for i in 0..marks.len() {
         if !marks[i] {
-            let mut ones_positions = vec![false; rows];
-            for j in 0..rows {
-                if transpose[j][i] {
-                    ones_positions[j] = true;
-                }
-            }
+            let start2 = Instant::now();
             let mut solution_vector = vec![0; cols];
             solution_vector[i] = 1;
             for n in 0..cols {
                 if marks[n] {
                     for m in 0..rows {
-                        if transpose[m][n] && ones_positions[m] {
+                        if transpose[m][n] && transpose[m][i] {
                             solution_vector[n] = 1;
                             break;
                         }
                     }
                 }
             }
-            solution_vectors.push(solution_vector);
+            let duration2 = start2.elapsed();
+            println!("Forming dependecy vector took {:?}", duration2);
+
+            // println!("Dependecy {:?}", solution_vector);
+            let start3 = Instant::now();
+            if let Some((factor1, factor2)) = find_factors_from_dependencies(&smooth_numbers, &factor_base, &solution_vector, &n) {
+                println!("Finding solution vector for successful factorization took {:?}", start1.elapsed());
+                return Some((factor1, factor2));
+                // println!("Factors {}, {}", factor1, factor2);
+            }
+            let duration3 = start3.elapsed();
+            println!("Checking dependecy vector took {:?}", duration3);
+        }
+    }
+    let duration1 = start1.elapsed();
+    println!("Adding solution vectors done in {:?}", duration1);
+
+    None
+}
+
+fn csr_to_csc(csr_matrix: &Vec<BTreeSet<usize>>, cols: &usize) -> Vec<BTreeSet<usize>> {
+    let mut csc_matrix: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); *cols];
+
+    for (i, row) in csr_matrix.iter().enumerate() {
+        for &val in row.iter() {
+            csc_matrix[val].insert(i);
         }
     }
 
-    solution_vectors
+    csc_matrix
+}
+
+fn csc_to_csr(csc_matrix: &Vec<BTreeSet<usize>>, rows: &usize) -> Vec<BTreeSet<usize>> {
+    let mut csr_matrix: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); *rows];
+
+    for (i, col) in csc_matrix.iter().enumerate() {
+        for &val in col.iter() {
+            csr_matrix[val].insert(i);
+        }
+    }
+
+    csr_matrix
+}
+
+fn matrix_reduction(csr_matrix: &Vec<BTreeSet<usize>>, rows: &usize, cols: &usize) -> Option<(Vec<BTreeSet<usize>>, Vec<BTreeSet<usize>>, Vec<(usize, usize)>)> {
+
+    // Creating compressed sparse column (CSC) from compressed sparse row (CSR)
+    println!("Creating CSC from CSR");
+    let csc_matrix: Vec<BTreeSet<usize>> = csr_to_csc(csr_matrix, &cols);
+
+    let mut csr_matrix_copy = csr_matrix.clone();
+    let mut csc_matrix_copy = csc_matrix.clone();
+    
+    let mut csc_matrix_inactive: Vec<BTreeSet<usize>> = Vec::new();
+
+    let mut active_columns_remaining = true;
+
+    // Percentage which designates how much of columns to declare as inactive
+    let mut percentage = 0.05;
+    let mut inactive_columns: Vec<usize> = Vec::new();
+    let mut deleted_rows: Vec<usize> = Vec::new();
+    let mut row_additions: Vec<(usize, usize)> = Vec::new();
+
+    // println!("CSR: {:?}", csr_matrix_copy);
+    // println!("CSC: {:?}", csc_matrix_copy);
+
+    print_csr_with_weights(&csr_matrix_copy, &csc_matrix_copy);
+    println!();
+
+    while active_columns_remaining {
+        active_columns_remaining = false;
+        // Eliminating rows and columns of the sparse matrix
+		// Based on paper https://math.dartmouth.edu/~carlp/PDF/paper86.pdf
+	
+		// Step 0 - Declare 5% of heaviest columns as inactive
+		println!("Starting step 0 - removing {}% of the heaviest columns", percentage*100.0);
+		// Calculate the weight of each column
+		let mut sizes: Vec<(usize, usize)> = csc_matrix_copy
+			.iter()
+			.enumerate()
+			.map(|(index, column)| (index, column.len()))
+			.collect();
+
+		sizes.sort_by(|a, b| b.1.cmp(&a.1));
+	
+		let count_to_remove = (percentage * (sizes.len() as f64)).ceil() as usize;
+	
+		for i in (0..count_to_remove).rev() {
+			for &val in csc_matrix_copy[sizes[i].0].iter() {
+				csr_matrix_copy[val].remove(&sizes[i].0);
+			}
+			
+			// Here we are only emptying the columns to remove
+			// If we remove columns the indicies will get shifted
+			csc_matrix_copy[sizes[i].0].clear();
+			inactive_columns.push(sizes[i].0);
+		}
+	
+		// println!("CSR: {:?}", csr_matrix_copy);
+		// println!("CSC: {:?}", csc_matrix_copy);
+
+        print_csr_with_weights(&csr_matrix_copy, &csc_matrix_copy);
+        println!();
+	
+		let mut i = 0;
+		let mut deleted = true;
+		let mut ejected_excess_rows;
+
+		println!("Step 1 and 2 - Ejecting columns of weight 0 and 1");
+		println!("Step 3 - Ejecting excess rows");
+		loop {
+			// Step 1 - Eject columns of weight 0
+			// Step 2 - Eject columns of weight 1 and corresponding row
+			while deleted {
+				deleted = false;
+		
+                i = 0;
+				while i < csc_matrix_copy.len() {
+		
+					if csc_matrix_copy[i].len() == 0 {
+						// csc_matrix_copy.remove(i);
+						// deleted = true;
+						i += 1;
+					} else if csc_matrix_copy[i].len() == 1 {
+						let column_copy = csc_matrix_copy[i].clone();
+						for &col_val in column_copy.iter() {
+							for &row_val in csr_matrix_copy[col_val].iter() {
+								csc_matrix_copy[row_val].remove(&col_val);
+							}
+			
+							// csr_matrix_copy.remove(col_val);
+							csr_matrix_copy[col_val].clear();
+							deleted_rows.push(col_val);
+						}
+		
+						// csc_matrix_copy.remove(i);
+						csc_matrix_copy[i].clear();
+						deleted = true;
+					} else {
+						i += 1;
+					}
+				}
+			}
+		
+			// println!("CSR: {:?}", csr_matrix_copy);
+			// println!("CSC: {:?}", csc_matrix_copy);
+	
+			// Step 3 - Eject excess rows
+			ejected_excess_rows = false;
+			let number_of_rows = csr_matrix_copy.iter().filter(|set| !set.is_empty()).count();
+			let number_of_cols = csc_matrix_copy.iter().filter(|set| !set.is_empty()).count();
+			if number_of_rows > number_of_cols + 10 {
+				let mut row_sizes: Vec<(usize, usize)> = csr_matrix_copy
+					.iter()
+					.enumerate()
+					.map(|(index, row)| (index, row.len()))
+					.collect();
+		
+				row_sizes.sort_by(|a, b| b.1.cmp(&a.1));
+		
+				let count_rows_to_remove = number_of_rows - number_of_cols - 10;
+		
+				let row_indicies_to_remove: Vec<usize> = row_sizes.iter().take(count_rows_to_remove).map(|(i, _)| *i).collect();
+		
+				for &row_index in row_indicies_to_remove.iter() {
+					for &val in csr_matrix_copy[row_index].iter() {
+						csc_matrix_copy[val].remove(&row_index);
+					}
+				}
+
+				for (i, row) in csr_matrix_copy.iter_mut().enumerate() {
+					if row_indicies_to_remove.contains(&i) {
+						row.clear(); // Empty the BTreeSet at index `i`
+						deleted_rows.push(i);
+					}
+				}
+	
+				ejected_excess_rows = true;
+			}
+	
+            // print_csr_with_weights(&csr_matrix_copy, &csc_matrix_copy);
+            // println!();
+            // println!("CSR: {:?}", csr_matrix_copy);
+            // println!();
+            // println!("CSC: {:?}", csc_matrix_copy);
+            // println!();
+            
+			if !deleted && !ejected_excess_rows {
+				break;
+			}
+		}
+	
+		// println!("CSR: {:?}", csr_matrix_copy);
+		// println!("CSC: {:?}", csc_matrix_copy);
+	
+		// Step 4 - Use rows of weight 1 to eliminate corresponding column
+        // Here we essentially add this row to all rows where in the
+        // corresponidng column we have a non-zero element
+        // lack implementation    
+	
+		println!("Step 4 - Eliminating rows with weight 1");
+		deleted = true;
+        print_csr_with_weights(&csr_matrix_copy, &csc_matrix_copy);
+		while deleted {
+			deleted = false;
+			i = 0;
+			while i < csr_matrix_copy.len() {
+				if csr_matrix_copy[i].len() == 1 {
+					if let Some(&col_index) = csr_matrix_copy[i].first() {
+						for &row_index in csc_matrix_copy[col_index].iter() {
+							csr_matrix_copy[row_index].remove(&col_index);
+
+                            if i != row_index {
+                                row_additions.push((i, row_index));
+                            }
+						}
+	
+						csc_matrix_copy[col_index].clear();
+					}
+	
+					csr_matrix_copy[i].clear();
+					deleted_rows.push(i);
+					deleted = true;
+				}
+				i += 1;
+			}
+
+            // println!("{:?}", row_additions);
+            // print_csr_with_weights(&csr_matrix_copy, &csc_matrix_copy);
+            // println!();
+		}
+	
+		// println!("CSR: {:?}", csr_matrix_copy);
+		// println!("CSC: {:?}", csc_matrix_copy);
+	
+		for col in csc_matrix_copy.iter() {
+			if col.len() > 0 {
+				active_columns_remaining = true;
+                percentage = 0.001;
+			}
+		}
+    }
+
+    inactive_columns.sort();
+	for i in 0..inactive_columns.len() {
+		csc_matrix_inactive.push(csc_matrix[inactive_columns[i]].clone());
+    }
+	
+	let mut csr_matrix_inactive = csc_to_csr(&csc_matrix_inactive, &rows);
+
+    print_csr_with_weights(&csr_matrix_inactive, &csc_matrix_inactive);
+    println!();
+
+    // println!("Removed rows {:?}", deleted_rows);
+    // println!("Row additions {:?}", row_additions);
+
+    println!("Repeating row operations on the inactive part");
+
+    for (row1, row2) in row_additions.iter() {
+        csr_matrix_inactive[*row2] = csr_matrix_inactive[*row2].symmetric_difference(&csr_matrix_inactive[*row1]).cloned().collect();
+    }
+
+    csc_matrix_inactive = csr_to_csc(&csr_matrix_inactive, &cols);
+
+    // Now we preform the recorded operations on the inactive part
+    for &deleted_row in deleted_rows.iter() {
+        for &col_index in csr_matrix_inactive[deleted_row].iter() {
+            csc_matrix_inactive[col_index].remove(&deleted_row);
+        }
+
+          csr_matrix_inactive[deleted_row].clear();
+    }
+
+    print_csr_with_weights(&csr_matrix_inactive, &csc_matrix_inactive);
+    println!();
+
+    // csr_matrix_inactive.retain(|row| !row.is_empty());
+    // csc_matrix_inactive.retain(|col| !col.is_empty());
+
+    // println!("Final CSR {:?}", csr_matrix_inactive);
+    // println!("Final CSC {:?}", csc_matrix_inactive);
+    Some((csc_matrix_inactive, csr_matrix_inactive, row_additions))
+}
+
+fn gaussian_elimination_mod2_csr(csr_matrix: &mut Vec<BTreeSet<usize>>, factor_base_length: &usize, smooth_numbers: &[(BigInt, BigInt)], n: &BigInt) -> Option<(BigInt, BigInt)> {
+    let rows = smooth_numbers.len();
+    let cols = factor_base_length;
+
+    let (mut csc_matrix_inactive, mut csr_matrix_inactive, row_additions) = match matrix_reduction(csr_matrix, &rows, &cols) {
+        Some((csc, csr, row_additions)) => (csc, csr, row_additions),
+        None => return None,
+    };
+
+    let mut marks = vec![false; csr_matrix_inactive.len()];
+
+    println!("Starting column operations");
+    let start = Instant::now();
+    for i in 0..csc_matrix_inactive.len() {
+        let column = csc_matrix_inactive[i].clone();
+        if let Some(&non_zero) = column.first() {
+            marks[non_zero] = true;
+
+            for j in 0..csc_matrix_inactive.len() {
+                if j != i {
+                    if csc_matrix_inactive[j].contains(&non_zero) {
+                        let new_column: BTreeSet<usize> = csc_matrix_inactive[j].symmetric_difference(&column).cloned().collect();
+                        csc_matrix_inactive[j] = new_column;
+                    }
+                }
+            }
+        }
+    }
+    let duration = start.elapsed();
+    println!("Finished column operations in {:?}", duration);
+
+    // println!("Marks {:?}", marks);
+    // println!("CSC {:?}", csc_matrix_inactive);
+
+    csr_matrix_inactive = csc_to_csr(&csc_matrix_inactive, &rows);
+
+    for (row_num, mark) in marks.iter().enumerate() {
+        let mut dependecy_set: HashSet<usize> = HashSet::new();
+        if !mark && csr_matrix_inactive[row_num].len() > 0 {
+            dependecy_set.insert(row_num);
+            for i in 0..csc_matrix_inactive.len() {
+                if csc_matrix_inactive[i].contains(&row_num) {
+                    dependecy_set.extend(
+                        csc_matrix_inactive[i]
+                            .iter()
+                            .filter(|&&element| marks[element])
+                    );
+                }
+            }
+            println!("Dependecy {:?}",dependecy_set);
+            if let Some((factor1, factor2)) = find_factors_from_dependencies_2(&smooth_numbers, &dependecy_set, &n) {
+                // return Some((factor1, factor2));
+                println!("Factors {}, {}", factor1, factor2);
+            }
+        }
+    }
+
+    None
 }
 
 fn find_factors_from_dependencies(
-    smooth_numbers: &[(BigInt, BigInt)],
+    smooth_numbers: &[(BigInt, BigInt, Vec<u8>)],
+    factor_base: &Vec<i32>,
     solution_vector: &Vec<usize>,
     n: &BigInt,
 ) -> Option<(BigInt, BigInt)> {
     let mut x = BigInt::one();
-    let mut y = BigInt::one();
+    // let mut y = BigInt::one();
     
+    println!("Trying to find factors using dependecy");
+    println!("Multiplying smooth numbers based on the dependecy vector");
+    let start = Instant::now();
+    let mut product = vec![0u16; factor_base.len()];
+
+    for i in 0..solution_vector.len() {
+        if solution_vector[i] == 1 {
+            let (ref xi, _, ref exponent_vector) = smooth_numbers[i];
+
+            for (i, exponent) in exponent_vector.iter().enumerate() {
+                product[i] += *exponent as u16;
+            }
+            x = x * xi;
+        }
+    }
+    let duration = start.elapsed();
+    println!("Multiplication of smooths took {:?}", duration);
+    // println!("Product vector {:?}", product);
+
+    // we are halving all the exponents to take square root of y
+    println!("Calculating integer square root of y");
+    let mut sqrt_y: BigInt = BigInt::one();
+    for i in 0..product.len() {
+        product[i] /= 2;
+        
+        if product[i] > 0 {
+            for _ in 0..product[i] {
+                sqrt_y *= factor_base[i];
+            }
+        }
+    }
+    // println!("incorrect y= {:?}", sqrt_y);
+    // println!("correct y= {:?}", y);
+    /*
     for i in 0..solution_vector.len() {
         if solution_vector[i] == 1 {
             let (ref xi, ref x2) = smooth_numbers[i];
             x = x * xi;
             y = y * x2;
         }
+    }
+     */
+
+    println!("Multiplication of smooth relations finished");
+
+    // GCD computation (could be extracted to a separate function)
+    let gcd = |a: &BigInt, b: &BigInt| -> BigInt {
+        a.gcd(b)
+    };
+
+    // sqrt_y = integer_sqrt(&y);
+    // println!("sqrt y= {:?}", sqrt_y);
+    // Try both x+y and x-y for potential factors
+    let candidates = [
+        &x + &sqrt_y,  // larger + smaller
+        if &x > &sqrt_y { &x - &sqrt_y } else { &sqrt_y - &x }
+    ];
+
+    println!("Checking candidates");
+
+    for candidate in &candidates {
+        let potential_factor = gcd(candidate, n);
+        if potential_factor != BigInt::one() && potential_factor != *n {
+            return Some((potential_factor.clone(), n / potential_factor));
+        }
+    }
+
+    None
+}
+
+fn find_factors_from_dependencies_2(
+    smooth_numbers: &[(BigInt, BigInt)],
+    solution_vector: &HashSet<usize>,
+    n: &BigInt,
+) -> Option<(BigInt, BigInt)> {
+    let mut x = BigInt::one();
+    let mut y = BigInt::one();
+
+    for &val in solution_vector.iter() {
+        let (ref xi, ref x2) = smooth_numbers[val];
+            x = x * xi;
+            y = y * x2;
     }
 
     // GCD computation (could be extracted to a separate function)
@@ -674,26 +1151,27 @@ fn calculate_optimal_parameters(n: &BigInt) -> (usize, i32) {
 
 fn quadratic_sieve(n: BigInt) -> Option<(BigInt, BigInt)> {
     let (mut factor_base_size, mut sieve_range) = calculate_optimal_parameters(&n);
-    factor_base_size = 10000;
-    sieve_range = 150000000;
+    // factor_base_size = 150000;
+    // sieve_range = 100000000;
     println!("Factor base size {}; Sieve range {}", factor_base_size, sieve_range);
 
-    // let mut factor_base = generate_factor_base(&n, factor_base_size);
-    let factor_base = match load_factor_base("primes.txt", &n, factor_base_size) {
-        Ok(base) => base,
-        Err(e) => {
-            eprintln!("Error loading factor base: {}. Aborting.", e);
-            return None;
-        }
-    };
+    let mut factor_base = generate_factor_base(&n, factor_base_size);
+    // let factor_base = match load_factor_base("primes.txt", &n, factor_base_size) {
+    //     Ok(base) => base,
+    //     Err(e) => {
+    //         eprintln!("Error loading factor base: {}. Aborting.", e);
+    //         return None;
+    //     }
+    // };
     println!("Generated factor base of length {}", factor_base.len());
     // println!("Factor base {:?}", factor_base);
 
-    let (smooth_numbers, mut exponent_matrix) = sieve_segment(&n, &factor_base, sieve_range);
+    let (smooth_numbers, mut exponent_matrix, mut csr_matrix) = sieve_segment(&n, &factor_base, sieve_range);
     if smooth_numbers.len() < factor_base.len() - 2 {
         println!("Couldn't find enough smooth numbers, found only {}", smooth_numbers.len());
         return None;
     }
+    println!("Generated {:?} smooth numbers", smooth_numbers.len());
     // println!("Smooth numbers {:?}", smooth_numbers);
 
     // let mut matrix = build_exponent_matrix(&smooth_numbers, &factor_base);
@@ -702,19 +1180,16 @@ fn quadratic_sieve(n: BigInt) -> Option<(BigInt, BigInt)> {
     // _print_matrix(&matrix);
 
     // Compute null space vectors and try finding factors
-    let solution_vectors = fast_gaussian_elimination_mod2_bitmode(&mut exponent_matrix);
-
-
-    for solution_vector in solution_vectors {
-        if let Some((factor1, factor2)) = find_factors_from_dependencies(&smooth_numbers, &solution_vector, &n) {
-            return Some((factor1, factor2))
-        }
-    }
-
-
-    // if let Some((factor1, factor2)) = find_factors_from_dependencies(&smooth_numbers, &solution_vectors[0], &n) {
-    //    return Some((factor1, factor2))
+    // if let Some((factor1, factor2)) = gaussian_elimination_mod2_csr(&mut csr_matrix, &factor_base_size, &smooth_numbers, &n) {
+    //     return Some((factor1, factor2));
+    //     // println!("Factors: {}, {}", factor1, factor2);
+    // } else {
+    //     println!("The option with compressed matrices format failed");
     // }
+
+    if let Some((factor1, factor2)) = fast_gaussian_elimination_mod2_bitmode(&mut exponent_matrix, &smooth_numbers, &factor_base, &n, &csr_matrix) {
+        return Some((factor1, factor2));
+    }
 
     None
 }
@@ -722,15 +1197,19 @@ fn quadratic_sieve(n: BigInt) -> Option<(BigInt, BigInt)> {
 fn main() {
     use std::str::FromStr;
 
+    // let n = BigInt::from_str("21").expect("Invalid input number");
     // let n = BigInt::from_str("87463").expect("Invalid input number");
     // let n = BigInt::from_str("22112191").expect("Invalid input number");
     // let n = BigInt::from_str("983323723").expect("Invalid input number");
     // let n = BigInt::from_str("113102367570707").expect("Invalid input number");
-    // let n = BigInt::from_str("325623473415852922194895995986883442085541801085386132337237").expect("Invalid input number");
-    let n = BigInt::from_str("1767497181900566526866820090382275793007611").expect("Invalid input number");
+    let n = BigInt::from_str("325623473415852922194895995986883442085541801085386132337237").expect("Invalid input number");
+    // let n = BigInt::from_str("1767497181900566526866820090382275793007611").expect("Invalid input number");
+    // let n = BigInt::from_str("2603088633137800481394433122801584378509").expect("Invalid input number");
     // let n = BigInt::from_str("119").expect("Invalid input number");
 
     // let n = BigInt::from_str("18925339779841046878049").expect("Invalid input number");
+
+    // let n = BigInt::from_str("766271297648593927789104332278570649068883").expect("Invalid input number");
 
     if let Some((factor1, factor2)) = quadratic_sieve(n) {
         println!("Factors: {}, {}", factor1, factor2);
@@ -757,13 +1236,93 @@ fn main() {
         bitvec![u64, Lsb0; 0, 0, 0, 1]
     ];
 
+    let mut csr_matrix: Vec<BTreeSet<usize>> = vec![
+        BTreeSet::from([3, 5, 9]),
+        BTreeSet::from([0, 5, 6]),
+        BTreeSet::from([4]),
+        BTreeSet::from([0, 1, 5, 6, 8]),
+        BTreeSet::from([9]),
+        BTreeSet::from([1, 3, 4, 5]),
+        BTreeSet::from([3]),
+        BTreeSet::from([1, 3, 8]),
+        BTreeSet::from([0]),
+        BTreeSet::from([8])
+    ];
 
-    let solution_vectors = fast_gaussian_elimination_mod2_bitmode(&mut matrix);
-    println!("Number of solution vectors {}", solution_vectors.len());
-    for vector in solution_vectors {
-        println!("{:?}", vector);
-    }
+    let new_matrix = csr_to_matrix(&csr_matrix, &10);
+
+    _print_bit_matrix(&new_matrix);
+
+    let solution_vectors = gaussian_elimination_mod2_csr(&mut csr_matrix);
     */
+
+    /*
+    let mut target: BitVec<u64> = BitVec::repeat(false, 512);
+    let mut source: BitVec<u64> = BitVec::repeat(false, 512);
+
+    target.set(0, true);
+    target.set(2, true);
+    target.set(5, true);
+    target.set(6, true);
+    target.set(255, true);
+    target.set(254, true);
+    target.set(500, true);
+    target.set(501, true);
+    target.set(511, true);
+
+    source.set(0, true);
+    source.set(3, true);
+    source.set(4, true);
+    source.set(6, true);
+    source.set(255, true);
+    source.set(253, true);
+    source.set(500, true);
+    source.set(502, true);
+    source.set(511, true);
+
+    println!("{:?}", target);
+    println!("{:?}", source);
+
+    unsafe { xor_rows_avx2(&mut target, &source) };
+
+    println!("{:?}", target);
+    */
+}
+
+fn print_csr_with_weights(csr_matrix: &Vec<BTreeSet<usize>>, csc_matrix: &Vec<BTreeSet<usize>>) {
+
+    return;
+    let cols = csc_matrix.len();
+
+    for row in csr_matrix.iter() {
+        for i in 0..cols {
+            if row.contains(&i) {
+                print!("1 ",);
+            } else {
+                print!("0 ",);
+            }
+        }
+        print!("  {}", row.len());
+        println!();
+    }
+
+    println!();
+
+    for column in csc_matrix.iter() {
+        print!("{} ", column.len());
+    }
+}
+
+fn csr_to_matrix(csr_matrix: &Vec<BTreeSet<usize>>, cols: &usize) -> Vec<BitVec<u64>>{
+    let mut matrix = vec![BitVec::repeat(false, *cols); csr_matrix.len()];
+
+    for (i, row) in csr_matrix.iter().enumerate() {
+        for &col_index in row.iter() {
+            matrix[i].set(col_index, true);
+        }
+    }
+
+    matrix
 }
 
 /// Utility function to print a matrix in a readable format
