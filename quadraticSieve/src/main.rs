@@ -1,4 +1,5 @@
 use num_bigint::{BigInt, ToBigInt};
+use num_prime::factor;
 use num_traits::{One, Zero, ToPrimitive};
 use num_prime::nt_funcs::is_prime;
 use num_integer::Integer;
@@ -54,13 +55,13 @@ fn generate_and_save_primes(filename: &str, count: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn load_factor_base(filename: &str, n: &BigInt, num_primes: usize) -> io::Result<Vec<i32>> {
+fn load_factor_base(filename: &str, n: &BigInt, num_primes: usize) -> io::Result<Vec<i64>> {
     let file = File::open(filename)?;
     let reader = BufReader::new(file);
     let mut factor_base = Vec::new();
     
     for line in reader.lines() {
-        let prime: i32 = line?.parse().expect("Invalid number in primes file");
+        let prime: i64 = line?.parse().expect("Invalid number in primes file");
         if is_quadratic_residue(n, prime) {
             factor_base.push(prime);
             if factor_base.len() >= num_primes {
@@ -72,7 +73,7 @@ fn load_factor_base(filename: &str, n: &BigInt, num_primes: usize) -> io::Result
     Ok(factor_base)
 }
 
-fn generate_factor_base(n: &BigInt, num_primes: usize) -> Vec<i32> {
+fn generate_factor_base(n: &BigInt, num_primes: usize) -> Vec<i64> {
     let mut factor_base = vec![2]; // Always include 2
     let mut candidate = 3;
 
@@ -87,16 +88,16 @@ fn generate_factor_base(n: &BigInt, num_primes: usize) -> Vec<i32> {
     factor_base
 }
 
-fn is_quadratic_residue(n: &BigInt, p: i32) -> bool {
+fn is_quadratic_residue(n: &BigInt, p: i64) -> bool {
     let p_big = BigInt::from(p);
     
-    let exp = (&p_big - BigInt::one()) / BigInt::from(2i32); // (p - 1) / 2
+    let exp = (&p_big - BigInt::one()) / BigInt::from(2i64); // (p - 1) / 2
 
     // Euler's Criterion: n^((p-1)/2) ≡ 1 (mod p)
     n.modpow(&exp, &p_big) == BigInt::one()
 }
 
-fn is_b_smooth(num: &BigInt, factor_base: &[i32]) -> bool {
+fn is_b_smooth(num: &BigInt, factor_base: &[i64]) -> bool {
     if num.is_zero() {
         return false;
     }
@@ -148,18 +149,18 @@ fn approximate_log(n: &BigInt) -> f64 {
     }
 }
 
-/// Compute n mod p (p fits in i32, so we can reduce n to a i32 as well)
-fn mod_i32(n: &num_bigint::BigInt, p: i32) -> i32 {
+/// Compute n mod p (p fits in i64, so we can reduce n to a i64 as well)
+fn mod_i64(n: &num_bigint::BigInt, p: i64) -> i64 {
     let p_big = p.to_bigint().unwrap();
-    // (n % p_big) is a BigInt. Convert it to u64 (or directly to i32 if safe).
-    // Since p fits into i32 and we are doing modulo p, the result must be < p and fits in i32.
+    // (n % p_big) is a BigInt. Convert it to u64 (or directly to i64 if safe).
+    // Since p fits into i64 and we are doing modulo p, the result must be < p and fits in i64.
     let (_, mod_res) = (n % &p_big).to_u64_digits();
 
-    mod_res[0] as i32
+    mod_res[0] as i64
 }
 
-/// Compute base^exp mod p for i32 with u64 intermediate to avoid overflow
-fn mod_exp(base: i32, exp: i32, p: i32) -> i32 {
+/// Compute base^exp mod p for i64 with u64 intermediate to avoid overflow
+fn mod_exp(base: i64, exp: i64, p: i64) -> i64 {
     let mut result = 1u64;
     let mut base64 = base as u64;
     let mut e = exp;
@@ -174,12 +175,12 @@ fn mod_exp(base: i32, exp: i32, p: i32) -> i32 {
         base64 = (base64 * base64) % p64;
         e >>= 1;
     }
-    result as i32
+    result as i64
 }
 
 /// Evaluate polynomial value using Horner's method
 /// https://en.wikipedia.org/wiki/Horner%27s_method
-fn eval_poly(coeff: Vec<i32>, x: i32) -> BigInt {
+fn eval_poly(coeff: Vec<i64>, x: i64) -> BigInt {
     let mut result = BigInt::zero();
 
     for &c in coeff.iter() {
@@ -190,12 +191,12 @@ fn eval_poly(coeff: Vec<i32>, x: i32) -> BigInt {
     return result;
 }
 
-/// Compute modular square roots of n modulo p (p is a i32 prime).
+/// Compute modular square roots of n modulo p (p is a i64 prime).
 /// Return either zero, one, or two solutions.
 /// Implement Tonelli-Shanks or a simpler method if p is a special form prime.
-fn modular_sqrt(n: &BigInt, p: i32) -> Vec<i32> {
+fn modular_sqrt(n: &BigInt, p: i64) -> Vec<i64> {
     // Reduce n mod p
-    let n_mod_p = mod_i32(n, p);
+    let n_mod_p = mod_i64(n, p);
 
     if p == 2 {
         // x^2 = n mod 2 is trivial:
@@ -222,7 +223,7 @@ fn modular_sqrt(n: &BigInt, p: i32) -> Vec<i32> {
     if p % 4 == 3 {
         let x = mod_exp(n_mod_p, (p + 1) / 4, p);
         let x2 = (x as u64 * x as u64) % p as u64;
-        if x2 as i32 == n_mod_p {
+        if x2 as i64 == n_mod_p {
             // x is a solution
             let x_neg = p - x;
             if x != x_neg {
@@ -245,7 +246,7 @@ fn modular_sqrt(n: &BigInt, p: i32) -> Vec<i32> {
     }
 
     // Step 2: Find z, a non-residue
-    let mut z = 2i32;
+    let mut z = 2i64;
     while mod_exp(z, (p - 1) / 2, p) != p - 1 {
         z += 1;
     }
@@ -267,7 +268,7 @@ fn modular_sqrt(n: &BigInt, p: i32) -> Vec<i32> {
         let mut t2i = t;
         let mut i = 0;
         for idx in 1..m {
-            t2i = (t2i as u64 * t2i as u64 % p as u64) as i32;
+            t2i = (t2i as u64 * t2i as u64 % p as u64) as i64;
             if t2i == 1 {
                 i = idx;
                 break;
@@ -281,9 +282,9 @@ fn modular_sqrt(n: &BigInt, p: i32) -> Vec<i32> {
 
         let b = mod_exp(c, 1 << (m - i - 1), p);
         // Update
-        r = (r as u64 * b as u64 % p as u64) as i32;
-        c = (b as u64 * b as u64 % p as u64) as i32;
-        t = (t as u64 * c as u64 % p as u64) as i32;
+        r = (r as u64 * b as u64 % p as u64) as i64;
+        c = (b as u64 * b as u64 % p as u64) as i64;
+        t = (t as u64 * c as u64 % p as u64) as i64;
         m = i;
     }
 
@@ -300,8 +301,8 @@ fn modular_sqrt(n: &BigInt, p: i32) -> Vec<i32> {
 /// Given the start and end of the sieve in terms of x (BigInt),
 /// find the first position in the sieve array >= x_start that satisfies x ≡ x0 (mod p).
 fn align_position(
-    x0: i32,
-    p: i32,
+    x0: i64,
+    p: i64,
     x_start: &BigInt,
     x_end: &BigInt
 ) -> Option<usize> {
@@ -318,7 +319,7 @@ fn align_position(
     let x_start_mod_p = if digits.is_empty() {
         0
     } else {
-        digits[0] as i32
+        digits[0] as i64
     };
     let offset = if x0 >= x_start_mod_p {
         x0 - x_start_mod_p
@@ -334,7 +335,7 @@ fn align_position(
     Some(offset as usize)
 }
 
-fn calculate_threshold(factor_base: &[i32], n: &BigInt) -> f64 {
+fn calculate_threshold(factor_base: &[i64], n: &BigInt) -> f64 {
     // Estimate the average number of prime factors needed for smoothness
     let ln_n = approximate_log(n);
     let ln_largest_prime = (*factor_base.last().unwrap() as f64).ln();
@@ -352,19 +353,47 @@ fn calculate_threshold(factor_base: &[i32], n: &BigInt) -> f64 {
     sum * 1.1 // Add 10% margin
 }
 
+/// Computes the modular inverse of `a` modulo `m`.
+/// Returns the inverse in the range [0, m-1].
+/// Panics if the inverse does not exist (i.e. if gcd(a, m) != 1).
+fn inv_mod(a: i64, m: i64) -> i64 {
+    let (x, _y, gcd) = extended_euclid(a, m);
+    // For a modular inverse to exist, gcd(a, m) must be 1.
+    if gcd != 1 {
+        panic!("No modular inverse exists since gcd({}, {}) != 1", a, m);
+    }
+    // Adjust x to be in the range [0, m-1]
+    ((x % m) + m) % m
+}
+
+/// Recursively computes coefficients (x, y) such that:
+/// a*x + b*y = gcd(a, b)
+/// Returns a tuple (x, y, gcd(a, b)).
+fn extended_euclid(a: i64, b: i64) -> (i64, i64, i64) {
+    if a == 0 {
+        // Base case: 0*x + b*y = b  (so x = 0, y = 1)
+        return (0, 1, b);
+    }
+    // Recursively call for (b mod a, a)
+    let (x, y, gcd) = extended_euclid(b % a, a);
+    // Back-substitution to update coefficients:
+    // x_new = y - (b / a) * x, and y_new = x.
+    (y - (b / a) * x, x, gcd)
+}
+
 /// Computing the first polynomial for the
 /// Self-Initialising Quadratic Sieve
-fn siqs_first_poly(n: &BigInt, m: i32, factor_base: &Vec<i32>) {
+fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec<Vec<i64>>) -> (Vec<BigInt>, Vec<i64>, Vec<i64>, Vec<(i64, i64, i64)>) {
 
     let mut p_min_i = -1;
     let mut p_max_i = -1;
 
     for (i, &p) in factor_base.iter().enumerate() {
         if p_min_i == -1 && p >= 400 {
-            p_min_i = i as i32;
+            p_min_i = i as i64;
         }
         if p_max_i == -1 && p > 4000 {
-            p_max_i = (i - 1) as i32;
+            p_max_i = (i - 1) as i64;
             break;
         }
     }
@@ -375,14 +404,14 @@ fn siqs_first_poly(n: &BigInt, m: i32, factor_base: &Vec<i32>) {
 
     // looking for product of some primes from factor base
     // so that a is close to target
-    let mut best_q: Vec<i32>;
-    let mut best_a: i32;
+    let mut best_q: Vec<i64>;
+    let mut best_a: i64;
     let mut best_ratio: f64 = -1.0;
 
     let mut rng = rand::thread_rng();
     for _ in 0..30 {
         let mut a = 1;
-        let mut q: Vec<i32> = Vec::new();
+        let mut q: Vec<i64> = Vec::new();
 
         while BigInt::from(a) < target1 {
             let mut p_i = 0;
@@ -404,18 +433,63 @@ fn siqs_first_poly(n: &BigInt, m: i32, factor_base: &Vec<i32>) {
 
     let a = best_a.clone();
     let q = best_q.clone();
+
+    let mut b_arr: Vec<i64> = Vec::new();
+    for i in 0..q.len() {
+        let q_l = factor_base[q[i] as usize];
+
+        assert!(a % q_l == 0);
+
+        let mut taq = (mod_squares[q[i] as usize][0] * inv_mod(a / q_l, q_l)) % q_l;
+        if taq > q_l / 2 {
+            taq = q_l - taq;
+        }
+        b_arr.push(a / q_l * taq);
+    }
+
+    let mut b = b_arr.iter().sum::<i64>() % a;
+    let b_orig = b;
+    if 2 * b > a {
+        b = a - b;
+    }
+
+    assert!(0 < b);
+    assert!(2 * b <= a);
+    assert!((b * b - n) % a == BigInt::zero());
+
+    let g = vec![b * b - n, (2 * a * b).into(), (a * a).into()];
+    let h = vec![b, a];
+
+    let mut inv = Vec::new();
+    for (i, &p) in factor_base.iter().enumerate() {
+        if a % p != 0 {
+            let inverse = inv_mod(a, p);
+            inv.push((
+                inverse,
+                (inverse * (mod_squares[i][0] - b)) % p,
+                (inverse * (-mod_squares[i][0] - b)) % p
+            ))
+        }
+    }
+
+    (g, h, b_arr, inv)
+}
+
+/// Compute the (i + 1)-th polynomial for the SIQS
+fn siqs_next_poly(n: &BigInt, factor_base: &Vec<i64>, i: i32, g: &Vec<BigInt>, b: Vec<i64>) {
+
 }
 
 /// Main sieving function:
 /// n: The large integer to factor.
 /// factor_base: The primes to be used in the sieve.
 /// range: How far from sqrt(n) we sieve on each side.
-fn sieve_segment(n: &BigInt, factor_base: &[i32], range: i32) -> (Vec<(BigInt, BigInt, Vec<u8>)>, Vec<BitVec<u64>>, Vec<BTreeSet<usize>>) {
+fn sieve_segment(n: &BigInt, factor_base: &[i64], range: i64) -> (Vec<(BigInt, BigInt, Vec<u8>)>, Vec<BitVec<u64>>, Vec<BTreeSet<usize>>) {
     let sqrt_n = integer_sqrt(n);
     println!("sqrt_n = {}", sqrt_n);
 
     // Adjust segment size based on factor base size
-    let segment_size = (10000i32).min(range);
+    let segment_size = (10000i64).min(range);
     let num_segments = if range == segment_size {
         range / segment_size
     } else {
@@ -533,7 +607,7 @@ fn sieve_segment(n: &BigInt, factor_base: &[i32], range: i32) -> (Vec<(BigInt, B
     (all_smooth, exponent_matrix_bit, csr_matrix)
 }
 
-fn _find_smooth_numbers(factor_base: &[i32], smooth_candidates: Vec<(BigInt, BigInt)>) -> Vec<(BigInt, BigInt)> {
+fn _find_smooth_numbers(factor_base: &[i64], smooth_candidates: Vec<(BigInt, BigInt)>) -> Vec<(BigInt, BigInt)> {
     let mut smooth_numbers = Vec::new();
     
     for (x, x2) in smooth_candidates {
@@ -545,7 +619,7 @@ fn _find_smooth_numbers(factor_base: &[i32], smooth_candidates: Vec<(BigInt, Big
 }
 
 /*
-fn build_exponent_matrix(smooth_numbers: &[(BigInt, BigInt)], factor_base: &[i32]) -> DMatrix<u8> {
+fn build_exponent_matrix(smooth_numbers: &[(BigInt, BigInt)], factor_base: &[i64]) -> DMatrix<u8> {
     let rows = smooth_numbers.len();
     let cols = factor_base.len();
     
@@ -667,7 +741,7 @@ unsafe fn xor_rows_avx2(target: &mut BitVec<u64>, source: &BitVec<u64>) {
     // }
 }
 
-fn fast_gaussian_elimination_mod2_bitmode(matrix: &mut Vec<BitVec<u64>>, smooth_numbers: &[(BigInt, BigInt, Vec<u8>)], factor_base: &Vec<i32>, n: &BigInt, csr_matrix: &Vec<BTreeSet<usize>>) -> Option<(BigInt, BigInt)> {
+fn fast_gaussian_elimination_mod2_bitmode(matrix: &mut Vec<BitVec<u64>>, smooth_numbers: &[(BigInt, BigInt, Vec<u8>)], factor_base: &Vec<i64>, n: &BigInt, csr_matrix: &Vec<BTreeSet<usize>>) -> Option<(BigInt, BigInt)> {
     let mut marks = vec![false; matrix.len()];
 
     let mut rows = matrix.len();
@@ -1071,7 +1145,7 @@ fn gaussian_elimination_mod2_csr(csr_matrix: &mut Vec<BTreeSet<usize>>, factor_b
 
 fn find_factors_from_dependencies(
     smooth_numbers: &[(BigInt, BigInt, Vec<u8>)],
-    factor_base: &Vec<i32>,
+    factor_base: &Vec<i64>,
     solution_vector: &Vec<usize>,
     n: &BigInt,
 ) -> Option<(BigInt, BigInt)> {
@@ -1184,7 +1258,7 @@ fn find_factors_from_dependencies_2(
     None
 }
 
-fn calculate_optimal_parameters(n: &BigInt) -> (usize, i32) {
+fn calculate_optimal_parameters(n: &BigInt) -> (usize, i64) {
     let bits = n.bits() as f64;
     
     // Use bit length instead of n directly
@@ -1199,7 +1273,7 @@ fn calculate_optimal_parameters(n: &BigInt) -> (usize, i32) {
     let factor_base_size = (l_n.sqrt() * 0.5).ceil() as usize;
     
     // Sieve interval ≈ L(n) * sqrt(2)
-    let sieve_range = (l_n * 2.0_f64.sqrt()).ceil() as i32;
+    let sieve_range = (l_n * 2.0_f64.sqrt()).ceil() as i64;
     
     (factor_base_size, sieve_range)
 }
