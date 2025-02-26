@@ -353,6 +353,13 @@ fn calculate_threshold(factor_base: &[i64], n: &BigInt) -> f64 {
     sum * 1.1 // Add 10% margin
 }
 
+/// Structure to represent polynomial
+struct Poly {
+    coefficients: Vec<BigInt>,
+    a: Option<BigInt>,
+    b: Option<BigInt>
+}
+
 /// Computes the modular inverse of `a` modulo `m`.
 /// Returns the inverse in the range [0, m-1].
 /// Panics if the inverse does not exist (i.e. if gcd(a, m) != 1).
@@ -383,7 +390,7 @@ fn extended_euclid(a: i64, b: i64) -> (i64, i64, i64) {
 
 /// Computing the first polynomial for the
 /// Self-Initialising Quadratic Sieve
-fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec<Vec<i64>>) -> (Vec<BigInt>, Vec<i64>, Vec<i64>, Vec<(i64, i64, i64)>) {
+fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec<Vec<i64>>) -> (Poly, Poly, Vec<i64>, Vec<(i64, i64, i64)>) {
 
     let mut p_min_i = -1;
     let mut p_max_i = -1;
@@ -457,8 +464,16 @@ fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec
     assert!(2 * b <= a);
     assert!((b * b - n) % a == BigInt::zero());
 
-    let g = vec![b * b - n, (2 * a * b).into(), (a * a).into()];
-    let h = vec![b, a];
+    let g = Poly {
+        coefficients: vec![b * b - n, (2 * a * b).into(), (a * a).into()],
+        a: Some(a.into()),
+        b: Some(b_orig.into())
+    };
+    let h = Poly {
+        coefficients: vec![b.into(), a.into()],
+        a: None,
+        b: None
+    };
 
     let mut inv = Vec::new();
     for (i, &p) in factor_base.iter().enumerate() {
