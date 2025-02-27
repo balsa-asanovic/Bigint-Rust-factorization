@@ -356,8 +356,8 @@ fn calculate_threshold(factor_base: &[i64], n: &BigInt) -> f64 {
 /// Structure to represent polynomial
 struct Poly {
     coefficients: Vec<BigInt>,
-    a: Option<BigInt>,
-    b: Option<BigInt>
+    a: BigInt,
+    b: BigInt
 }
 
 /// Computes the modular inverse of `a` modulo `m`.
@@ -411,8 +411,8 @@ fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec
 
     // looking for product of some primes from factor base
     // so that a is close to target
-    let mut best_q: Vec<i64>;
-    let mut best_a: i64;
+    let mut best_q: Vec<i64> = Vec::new();
+    let mut best_a: i64 = 0;
     let mut best_ratio: f64 = -1.0;
 
     let mut rng = rand::thread_rng();
@@ -466,13 +466,13 @@ fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec
 
     let g = Poly {
         coefficients: vec![b * b - n, (2 * a * b).into(), (a * a).into()],
-        a: Some(a.into()),
-        b: Some(b_orig.into())
+        a: a.into(),
+        b: b_orig.into()
     };
     let h = Poly {
         coefficients: vec![b.into(), a.into()],
-        a: None,
-        b: None
+        a: BigInt::zero(),
+        b: BigInt::zero()
     };
 
     let mut inv = Vec::new();
@@ -491,8 +491,66 @@ fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec
 }
 
 /// Compute the (i + 1)-th polynomial for the SIQS
-fn siqs_next_poly(n: &BigInt, factor_base: &Vec<i64>, i: i32, g: &Vec<BigInt>, b: Vec<i64>) {
+fn siqs_next_poly(
+    n: &BigInt,
+    factor_base: &Vec<i64>,
+    i: i32,
+    g: Poly,
+    b_arr: &Vec<i64>,
+    mod_squares: Vec<i64>,
+    mut inv_arr: Vec<(i64, i64, i64)>)
+    ->
+    (Poly, Poly, Vec<(i64, i64, i64)>) {
+    
+    // lowest_set_bit finds the position of the least significant 1 in i's binary form
+    let v = i.trailing_zeros() as usize + 1; // trailing_zeros returns 0-based position
 
+    let power_of_two = BigInt::from(1u64) << v; // 2^v
+    let i_big = BigInt::from(i);
+    let quotient = (&i_big + &power_of_two - BigInt::one()) / &power_of_two; // ceil(i / 2^v)
+    let z = if quotient.mod_floor(&BigInt::from(2u64)) == BigInt::one() {
+        BigInt::from(-1i64)
+    } else {
+        BigInt::one()
+    };
+
+    // Step 3: Calculate b = (g.b_orig + 2 * z * B[v - 1]) % g.a
+    let two = BigInt::from(2u64);
+    let b_new = (&g.b + &two * &z * &b_arr[v - 1]) % &g.a;
+
+    // Step 4: Set a = g.a
+    let a = g.a.clone();
+
+    // Step 5: Adjust b if 2 * b > a
+    let mut b = b_new.clone();
+    if &two * &b > a {
+        b = &a - &b;
+    }
+
+    // Step 6: Verify (b^2 - n) % a == 0
+    let b_squared = &b * &b;
+    let check = (&b_squared - n) % &a;
+    assert!(check.is_zero(), "b^2 - n must be divisible by a");
+
+    let g = Poly {
+        coefficients: vec![b_squared - n, 2 * &a * &b, &a * &a],
+        a: a.clone(),
+        b: b_new
+    };
+    let h = Poly {
+        coefficients: vec![b.clone(), a.clone()],
+        a: BigInt::zero(),
+        b: BigInt::zero()
+    };
+
+    for (i, &p) in factor_base.iter().enumerate() {
+        if &a % p != BigInt::zero() {
+            inv_arr[i].1 = (inv_arr[i].0 * (mod_squares[i] - b.to_i64().unwrap())) % p;
+            inv_arr[i].2 = (inv_arr[i].0 * (-mod_squares[i] - b.to_i64().unwrap())) % p;
+        }
+    }
+
+    (g, h, inv_arr)
 }
 
 /// Main sieving function:
