@@ -5,6 +5,7 @@ use num_prime::nt_funcs::is_prime;
 use num_integer::Integer;
 use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
+use std::intrinsics::logf64;
 use std::io::{self, BufWriter, BufReader, Write, BufRead};
 use bitvec::prelude::*;
 use std::time::Instant;
@@ -180,10 +181,10 @@ fn mod_exp(base: i64, exp: i64, p: i64) -> i64 {
 
 /// Evaluate polynomial value using Horner's method
 /// https://en.wikipedia.org/wiki/Horner%27s_method
-fn eval_poly(coeff: Vec<i64>, x: i64) -> BigInt {
+fn eval_poly(coeff: Vec<BigInt>, x: i64) -> BigInt {
     let mut result = BigInt::zero();
 
-    for &c in coeff.iter() {
+    for c in coeff.iter() {
         result *= x;
         result += c;
     }
@@ -475,7 +476,7 @@ fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec
         b: BigInt::zero()
     };
 
-    let mut inv = Vec::new();
+    let mut inv = vec![(0, 0, 0); factor_base.len()];
     for (i, &p) in factor_base.iter().enumerate() {
         if a % p != 0 {
             let inverse = inv_mod(a, p);
@@ -497,8 +498,8 @@ fn siqs_next_poly(
     i: i32,
     g: Poly,
     b_arr: &Vec<i64>,
-    mod_squares: Vec<i64>,
-    mut inv_arr: Vec<(i64, i64, i64)>)
+    mod_squares: &Vec<Vec<i64>>,
+    mut inv_arr: &Vec<(i64, i64, i64)>)
     ->
     (Poly, Poly, Vec<(i64, i64, i64)>) {
     
@@ -545,12 +546,96 @@ fn siqs_next_poly(
 
     for (i, &p) in factor_base.iter().enumerate() {
         if &a % p != BigInt::zero() {
-            inv_arr[i].1 = (inv_arr[i].0 * (mod_squares[i] - b.to_i64().unwrap())) % p;
-            inv_arr[i].2 = (inv_arr[i].0 * (-mod_squares[i] - b.to_i64().unwrap())) % p;
+            inv_arr[i].1 = (inv_arr[i].0 * (mod_squares[i][0] - b.to_i64().unwrap())) % p;
+            inv_arr[i].2 = (inv_arr[i].0 * (-mod_squares[i][0] - b.to_i64().unwrap())) % p;
         }
     }
 
     (g, h, inv_arr)
+}
+
+/// Main sieving function for SIQS
+fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) {
+
+    let mut expected_relations = factor_base.len() + 100;
+    while expected_relations % 256 != 0 {
+        expected_relations += 1;
+    }
+
+    let mut mod_squares: Vec<Vec<i64>> = Vec::new();
+    for &p in factor_base.iter() {
+        let solutions = modular_sqrt(n, p);
+        mod_squares.push(solutions);
+    }
+
+    let mut logs = vec![0; factor_base.len()];
+    for (i, &p) in factor_base.iter().enumerate() {
+        logs[i] = p.ilog2();
+    }
+
+    let mut relations_count = 0;
+    let mut poly_num = 0;
+    let mut g = Poly {
+        coefficients: Vec::new(),
+        a: BigInt::from(0),
+        b: BigInt::from(0)
+    };
+    let mut h = Poly {
+        coefficients: Vec::new(),
+        a: BigInt::from(0),
+        b: BigInt::from(0)
+    };
+    let mut b_arr = Vec::new();
+    let mut inv_arr = Vec::new();
+
+    while relations_count < expected_relations {
+        if poly_num == 0 {
+            (g, h, b_arr, inv_arr) = siqs_first_poly(n, range, factor_base, &mod_squares);
+        } else {
+            (g, h, inv_arr) = siqs_next_poly(n, factor_base, poly_num, g, &b_arr, &mod_squares, &inv_arr);
+        }
+
+        if poly_num > 2i32.pow(b_arr.len() as u32 - 1) {
+            poly_num = 0;
+        }
+
+        let mut sieve_arr: Vec<BigInt> = vec![BigInt::zero(); 2 * range as usize + 1];
+
+        for (i, &p) in factor_base.iter().enumerate() {
+            if inv_arr[i].1 == 0 {
+                continue;
+            }
+
+            let mut i_start = -((range + inv_arr[i].1) / p);
+            let mut a_start = inv_arr[i].1 + i_start * p;
+            let mut start = a_start + range;
+            let end = 2 * range + 1;
+
+            for j in (start..end).step_by(p as usize) {
+                sieve_arr[j as usize] += logs[i];
+            }
+
+            i_start = -((range + inv_arr[i].2) / p);
+            a_start = inv_arr[i].2 + i_start * p;
+            start = a_start + range;
+
+            for j in (start..end).step_by(p as usize) {
+                sieve_arr[j as usize] += logs[i];
+            }
+        }
+
+        let sqrt_n = n.sqrt();
+        let limit = (range * sqrt_n).bits() - 1;
+
+        for (i, val) in sieve_arr.iter().enumerate() {
+            if val >= &BigInt::from(limit) {
+                let x = i as i64 - range;
+                let gx = eval_poly(g.coefficients.clone(), x);
+
+                
+            }
+        }
+    }
 }
 
 /// Main sieving function:
