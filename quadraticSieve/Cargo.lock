@@ -285,6 +285,7 @@ dependencies = [
  "num-bigint",
  "num-integer",
  "num-prime",
+ "num-rational",
  "num-traits",
  "rand",
  "rayon",
