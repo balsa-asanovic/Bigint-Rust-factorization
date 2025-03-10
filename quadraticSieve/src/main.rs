@@ -11,6 +11,7 @@ use std::time::Instant;
 use std::arch::x86_64::*;
 use num_integer::Roots;
 use rand::Rng;
+use std::str::FromStr;
 
 fn integer_sqrt(n: &BigInt) -> BigInt {
     if *n <= BigInt::zero() {
@@ -180,7 +181,7 @@ fn mod_exp(base: i64, exp: i64, p: i64) -> i64 {
 
 /// Evaluate polynomial value using Horner's method
 /// https://en.wikipedia.org/wiki/Horner%27s_method
-fn eval_poly(coeff: Vec<BigInt>, x: i64) -> BigInt {
+fn eval_poly(coeff: &Vec<BigInt>, x: i64) -> BigInt {
     let mut result = BigInt::zero();
 
     for c in coeff.iter().rev() {
@@ -363,10 +364,10 @@ struct Poly {
 /// Computes the modular inverse of `a` modulo `m`.
 /// Returns the inverse in the range [0, m-1].
 /// Panics if the inverse does not exist (i.e. if gcd(a, m) != 1).
-fn inv_mod(a: i64, m: i64) -> i64 {
-    let (x, _y, gcd) = extended_euclid(a, m);
+fn inv_mod(a: &BigInt, m: &BigInt) -> BigInt {
+    let (x, _y, gcd) = extended_euclid(&a, &m);
     // For a modular inverse to exist, gcd(a, m) must be 1.
-    if gcd != 1 {
+    if gcd != BigInt::one() {
         panic!("No modular inverse exists since gcd({}, {}) != 1", a, m);
     }
     // Adjust x to be in the range [0, m-1]
@@ -376,16 +377,41 @@ fn inv_mod(a: i64, m: i64) -> i64 {
 /// Recursively computes coefficients (x, y) such that:
 /// a*x + b*y = gcd(a, b)
 /// Returns a tuple (x, y, gcd(a, b)).
-fn extended_euclid(a: i64, b: i64) -> (i64, i64, i64) {
-    if a == 0 {
+fn extended_euclid(a: &BigInt, b: &BigInt) -> (BigInt, BigInt, BigInt) {
+    let big_zero = BigInt::zero();
+    if a == &big_zero {
         // Base case: 0*x + b*y = b  (so x = 0, y = 1)
-        return (0, 1, b);
+        return (BigInt::zero(), BigInt::one(), b.clone());
     }
     // Recursively call for (b mod a, a)
-    let (x, y, gcd) = extended_euclid(b % a, a);
+    let (x, y, gcd) = extended_euclid(&(b % a), a);
     // Back-substitution to update coefficients:
     // x_new = y - (b / a) * x, and y_new = x.
-    (y - (b / a) * x, x, gcd)
+    (y - (b / a) * &x, x, gcd)
+}
+
+/// Function used to chose the size of factor base
+/// And range for the sieve based on number of the
+/// digits of the number to factor
+fn siqs_choose_parameters(d: usize) -> (usize, i64) {
+    match d {
+        0..=34 => (200, 65536),
+        35..=36 => (300, 65536),
+        37..=38 => (400, 65536),
+        39..=40 => (500, 65536),
+        41..=42 => (600, 65536),
+        43..=44 => (700, 65536),
+        45..=48 => (1000, 65536),
+        49..=52 => (1200, 65536),
+        53..=56 => (2000, 65536 * 3),
+        57..=60 => (4000, 65536 * 3),
+        61..=66 => (6000, 65536 * 3),
+        67..=74 => (10000, 65536 * 3),
+        75..=80 => (30000, 65536 * 3),
+        81..=88 => (50000, 65536 * 3),
+        89..=94 => (60000, 65536 * 9),
+        _ => (100000, 65536 * 9),
+    }
 }
 
 /// Check if number can be factored with primes from factor base
@@ -399,7 +425,7 @@ fn siqs_trial_division(mut n: BigInt, factor_base: &Vec<i64>) -> Option<(Vec<u8>
         if &n % p == BigInt::zero() {
             let mut exp = 0u8;
             while &n % p == BigInt::zero() {
-                n = &n / p;
+                n = n / p;
                 exp += 1;
             }
             factor_exponents[i] = exp;
@@ -419,7 +445,7 @@ fn siqs_trial_division(mut n: BigInt, factor_base: &Vec<i64>) -> Option<(Vec<u8>
 
 /// Computing the first polynomial for the
 /// Self-Initialising Quadratic Sieve
-fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec<Vec<i64>>) -> (Poly, Poly, Vec<i64>, Vec<(BigInt, BigInt, BigInt)>) {
+fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec<Vec<i64>>) -> (Poly, Poly, Vec<BigInt>, Vec<(BigInt, BigInt, BigInt)>) {
 
     let mut p_min_i = -1;
     let mut p_max_i = -1;
@@ -436,21 +462,21 @@ fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec
 
     let big_2 = BigInt::from(2);
     // target values for coefficient a
-    let target = (big_2 * n).sqrt().to_f64().unwrap() / m as f64;
-    let target1 = &target / ((factor_base[p_min_i as usize] as f64 + factor_base[p_max_i as usize] as f64) / 2.0).sqrt();
+    let target = (big_2 * n).sqrt() / m;
+    let target1 = &target / ((factor_base[p_min_i as usize] + factor_base[p_max_i as usize]) / 2).sqrt();
 
     // looking for product of some primes from factor base
     // so that a is close to target
     let mut best_q: Vec<i64> = Vec::new();
-    let mut best_a: i64 = 0;
-    let mut best_ratio: f64 = -1.0;
+    let mut best_a = BigInt::zero();
+    let mut best_ratio = BigInt::from(-1);
 
     let mut rng = rand::thread_rng();
     for _ in 0..30 {
-        let mut a = 1;
+        let mut a = BigInt::one();
         let mut q: Vec<i64> = Vec::new();
 
-        while (a as f64) < target1 {
+        while a < target1 {
             let mut p_i = 0;
             while p_i == 0 || q.contains(&p_i) {
                 p_i = rng.gen_range(p_min_i..=p_max_i);
@@ -460,9 +486,9 @@ fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec
             q.push(p_i);
         }
 
-        let ratio: f64 = a as f64 / target.to_f64().unwrap();
+        let ratio: BigInt = (&a * 100) / &target;
 
-        if best_ratio == -1.0 || (ratio >= 0.9 && ratio < best_ratio) || best_ratio < 0.9 && ratio > best_ratio {
+        if best_ratio == BigInt::from(-1) || (ratio >= BigInt::from(90) && ratio < best_ratio) || best_ratio < BigInt::from(90) && ratio > best_ratio {
             best_q = q.clone();
             best_a = a.clone();
             best_ratio = ratio.clone();
@@ -471,52 +497,54 @@ fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec
 
     let a = best_a.clone();
     let q = best_q.clone();
+    // let a = BigInt::from_str("17370317933249803").expect("Invalid input number");
+    // let q = vec![72, 226, 143, 246, 93];
 
-    let mut b_arr: Vec<i64> = Vec::new();
+    let mut b_arr: Vec<BigInt> = Vec::new();
     for i in 0..q.len() {
-        let q_l = factor_base[q[i] as usize];
+        let q_l = BigInt::from(factor_base[q[i] as usize]);
 
-        assert!(a % q_l == 0);
+        assert!(&a % &q_l == BigInt::zero());
 
         let mod_square = &mod_squares[q[i] as usize];
-        let mut taq = (mod_square[mod_square.len() - 1] * inv_mod(a / q_l, q_l)) % q_l;
-        if taq > q_l / 2 {
-            taq = q_l - taq;
+        let mut taq = (mod_square[mod_square.len() - 1] * inv_mod(&(&a / &q_l), &q_l)) % &q_l;
+        if taq > &q_l / 2 {
+            taq = &q_l - taq;
         }
-        b_arr.push(a / q_l * taq);
+        b_arr.push(&a / q_l * taq);
     }
 
-    let mut b = b_arr.iter().sum::<i64>() % a;
-    let b_orig = b;
-    if 2 * b > a {
-        b = a - b;
+    let mut b = b_arr.iter().sum::<BigInt>() % &a;
+    let b_orig = b.clone();
+    if 2 * &b > a {
+        b = &a - b;
     }
 
-    assert!(0 < b);
-    assert!(2 * b <= a);
-    assert!((BigInt::from(b) * BigInt::from(b) - n) % a == BigInt::zero());
+    assert!(BigInt::zero() < b);
+    assert!(2 * &b <= a);
+    assert!(((&b * &b) - n) % &a == BigInt::zero());
 
     let g = Poly {
-        coefficients: vec![BigInt::from(b) * BigInt::from(b) - n, (BigInt::from(2) * BigInt::from(a) * BigInt::from(b)).into(), (BigInt::from(a) * BigInt::from(a)).into()],
-        a: a.into(),
+        coefficients: vec![&b * &b - n, (BigInt::from(2) * &a * &b).into(), (&a * &a).into()],
+        a: a.clone(),
         b: b_orig.into()
     };
     let h = Poly {
-        coefficients: vec![b.into(), a.into()],
+        coefficients: vec![b.clone(), a.clone()],
         a: BigInt::zero(),
         b: BigInt::zero()
     };
 
     let mut inv = Vec::new();
     for (i, &p) in factor_base.iter().enumerate() {
-        if a % p != 0 {
-            let inverse = BigInt::from(inv_mod(a, p));
-            let mod_square = &mod_squares[i];
+        if &a % p != BigInt::zero() {
             let big_p = BigInt::from(p);
+            let inverse = BigInt::from(inv_mod(&a, &big_p));
+            let mod_square = &mod_squares[i];
             inv.push((
                 inverse.clone(),
-                (&inverse * (mod_square[mod_square.len() - 1] - b)).mod_floor(&big_p),
-                (&inverse * (-mod_square[mod_square.len() - 1] - b)).mod_floor(&big_p)
+                (&inverse * (mod_square[mod_square.len() - 1] - &b)).mod_floor(&big_p),
+                (&inverse * (-mod_square[mod_square.len() - 1] - &b)).mod_floor(&big_p)
             ))
         } else {
             inv.push((BigInt::from(-1), BigInt::from(-1), BigInt::from(-1)));
@@ -532,7 +560,7 @@ fn siqs_next_poly(
     factor_base: &Vec<i64>,
     i: i32,
     g: Poly,
-    b_arr: &Vec<i64>,
+    b_arr: &Vec<BigInt>,
     mod_squares: &Vec<Vec<i64>>,
     inv_arr: &mut Vec<(BigInt, BigInt, BigInt)>)
     ->
@@ -583,8 +611,8 @@ fn siqs_next_poly(
         if &a % p != BigInt::zero() {
             let big_p = BigInt::from(p);
             let mod_square = &mod_squares[i];
-            inv_arr[i].1 = (&inv_arr[i].0 * (mod_square[mod_square.len() - 1] - b.to_i64().unwrap())).mod_floor(&big_p);
-            inv_arr[i].2 = (&inv_arr[i].0 * (-mod_square[mod_square.len() - 1] - b.to_i64().unwrap())).mod_floor(&big_p);
+            inv_arr[i].1 = (&inv_arr[i].0 * (mod_square[mod_square.len() - 1] - &b)).mod_floor(&big_p);
+            inv_arr[i].2 = (&inv_arr[i].0 * (-mod_square[mod_square.len() - 1] - &b)).mod_floor(&big_p);
         } else {
             inv_arr.push((BigInt::from(-1), BigInt::from(-1), BigInt::from(-1)));
         }
@@ -643,26 +671,27 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
         }
 
         let mut sieve_arr: Vec<BigInt> = vec![BigInt::zero(); 2 * range as usize + 1];
-
         for (i, &p) in factor_base.iter().enumerate() {
             if inv_arr[i].1 == BigInt::from(-1) || p <= 20 {
                 continue;
             }
 
-            let mut i_start = -((range + &inv_arr[i].1) / p);
-            let mut a_start = &inv_arr[i].1 + &i_start * p;
-            let mut start = &a_start + &range;
+            let inv_sol_1 = &inv_arr[i].1.to_i64().unwrap();
+            let i_start_1 = -((range + inv_sol_1) / p);
+            let a_start_1 = inv_sol_1 + &i_start_1 * p;
+            let start_1 = &a_start_1 + &range;
             let end = 2 * &range + 1;
 
-            for j in (start.to_i64().unwrap()..end).step_by(p as usize) {
+            for j in (start_1..end).step_by(p as usize) {
                 sieve_arr[j as usize] += logs[i];
             }
 
-            i_start = -((range + &inv_arr[i].2) / p);
-            a_start = &inv_arr[i].2 + i_start * p;
-            start = a_start + range;
+            let inv_sol_2 = &inv_arr[i].2.to_i64().unwrap();
+            let i_start_2 = -((range + inv_sol_2) / p);
+            let a_start_2 = inv_sol_2 + i_start_2 * p;
+            let start_2 = a_start_2 + range;
 
-            for j in (start.to_i64().unwrap()..end).step_by(p as usize) {
+            for j in (start_2..end).step_by(p as usize) {
                 sieve_arr[j as usize] += logs[i];
             }
         }
@@ -673,10 +702,14 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
         for (i, val) in sieve_arr.iter().enumerate() {
             if val >= &BigInt::from(limit) {
                 let x = i as i64 - range;
-                let gx = eval_poly(g.coefficients.clone(), x);
+                let gx = eval_poly(&g.coefficients, x);
+
+                // println!("passed the threshold");
+                // println!("val = {}", val);
+                // println!("threshold = {:?}", limit);
 
                 if let Some((factor_exponents, factor_indices)) = siqs_trial_division(gx.clone(), factor_base) {
-                    let u = eval_poly(h.coefficients.clone(), x);
+                    let u = eval_poly(&h.coefficients, x);
                     // println!("gx = {}", gx);
                     let v = gx;
                     assert!((&u * &u) % n == &v % n);
@@ -1006,7 +1039,6 @@ fn fast_gaussian_elimination_mod2_bitmode(matrix: &mut Vec<BitVec<u64>>, smooth_
     let start1 = Instant::now();
     for i in 0..marks.len() {
         if !marks[i] {
-            let start2 = Instant::now();
             let mut solution_vector = vec![0; cols];
             solution_vector[i] = 1;
             for n in 0..cols {
@@ -1019,18 +1051,13 @@ fn fast_gaussian_elimination_mod2_bitmode(matrix: &mut Vec<BitVec<u64>>, smooth_
                     }
                 }
             }
-            let duration2 = start2.elapsed();
-            println!("Forming dependecy vector took {:?}", duration2);
 
             // println!("Dependecy {:?}", solution_vector);
-            let start3 = Instant::now();
             if let Some((factor1, factor2)) = find_factors_from_dependencies(&smooth_numbers, &factor_base, &solution_vector, &n) {
                 println!("Finding solution vector for successful factorization took {:?}", start1.elapsed());
                 return Some((factor1, factor2));
                 // println!("Factors {}, {}", factor1, factor2);
             }
-            let duration3 = start3.elapsed();
-            println!("Checking dependecy vector took {:?}", duration3);
         }
     }
     let duration1 = start1.elapsed();
@@ -1372,8 +1399,8 @@ fn find_factors_from_dependencies(
     let mut x = BigInt::one();
     // let mut y = BigInt::one();
     
-    println!("Trying to find factors using dependecy");
-    println!("Multiplying smooth numbers based on the dependecy vector");
+    // println!("Trying to find factors using dependecy");
+    // println!("Multiplying smooth numbers based on the dependecy vector");
     let start = Instant::now();
     let mut product = vec![0u16; factor_base.len()];
 
@@ -1388,11 +1415,11 @@ fn find_factors_from_dependencies(
         }
     }
     let duration = start.elapsed();
-    println!("Multiplication of smooths took {:?}", duration);
-    println!("Product vector {:?}", product);
+    // println!("Multiplication of smooths took {:?}", duration);
+    // println!("Product vector {:?}", product);
 
     // we are halving all the exponents to take square root of y
-    println!("Calculating integer square root of y");
+    // println!("Calculating integer square root of y");
     let mut sqrt_y: BigInt = BigInt::one();
     for i in 0..product.len() {
         product[i] /= 2;
@@ -1415,7 +1442,7 @@ fn find_factors_from_dependencies(
     }
      */
 
-    println!("Multiplication of smooth relations finished");
+    // println!("Multiplication of smooth relations finished");
 
     // GCD computation (could be extracted to a separate function)
     let gcd = |a: &BigInt, b: &BigInt| -> BigInt {
@@ -1430,7 +1457,7 @@ fn find_factors_from_dependencies(
         if &x > &sqrt_y { &x - &sqrt_y } else { &sqrt_y - &x }
     ];
 
-    println!("Checking candidates");
+    // println!("Checking candidates");
 
     for candidate in &candidates {
         let potential_factor = gcd(candidate, n);
@@ -1499,9 +1526,11 @@ fn calculate_optimal_parameters(n: &BigInt) -> (usize, i64) {
 }
 
 fn quadratic_sieve(n: BigInt) -> Option<(BigInt, BigInt)> {
-    let (mut factor_base_size, mut sieve_range) = calculate_optimal_parameters(&n);
-    factor_base_size = 600;
-    sieve_range = 65536;
+    // let (mut factor_base_size, mut sieve_range) = calculate_optimal_parameters(&n);
+    // factor_base_size = 600;
+    // sieve_range = 65536;
+    let num_digits = n.to_str_radix(10).len();
+    let (mut factor_base_size, mut sieve_range) = siqs_choose_parameters(num_digits);
     println!("Factor base size {}; Sieve range {}", factor_base_size, sieve_range);
 
     let mut factor_base = generate_factor_base(&n, factor_base_size);
@@ -1553,14 +1582,14 @@ fn main() {
     // let n = BigInt::from_str("22112191").expect("Invalid input number");
     // let n = BigInt::from_str("983323723").expect("Invalid input number");
     // let n = BigInt::from_str("113102367570707").expect("Invalid input number");
-    // let n = BigInt::from_str("325623473415852922194895995986883442085541801085386132337237").expect("Invalid input number");
+    let n = BigInt::from_str("325623473415852922194895995986883442085541801085386132337237").expect("Invalid input number");
     // let n = BigInt::from_str("1767497181900566526866820090382275793007611").expect("Invalid input number");
     // let n = BigInt::from_str("2603088633137800481394433122801584378509").expect("Invalid input number");
     // let n = BigInt::from_str("119").expect("Invalid input number");
 
     // let n = BigInt::from_str("18925339779841046878049").expect("Invalid input number");
 
-    let n = BigInt::from_str("766271297648593927789104332278570649068883").expect("Invalid input number");
+    // let n = BigInt::from_str("766271297648593927789104332278570649068883").expect("Invalid input number");
 
     if let Some((factor1, factor2)) = quadratic_sieve(n) {
         println!("Factors: {}, {}", factor1, factor2);
