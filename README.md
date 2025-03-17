@@ -42,25 +42,6 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 cargo build --release
 ```
 
-## Usage Examples
-
-```rust
-// Example code will be provided for each method
-use factorization::*;
-
-// Trial Division
-let factors = trial_division::factorize(12345);
-
-// Fermat's Method
-let factors = fermat::factorize(5959);
-
-// Pollard's Rho
-let factors = pollard_rho::factorize(2465723);
-
-// Quadratic Sieve
-let factors = quadratic_sieve::factorize(big_number);
-```
-
 ## Performance Comparison
 
 | Method           | Optimal Number Size | Time Complexity    | Space Complexity   |
