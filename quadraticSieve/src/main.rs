@@ -152,11 +152,8 @@ fn approximate_log(n: &BigInt) -> f64 {
 /// Compute n mod p (p fits in i64, so we can reduce n to a i64 as well)
 fn mod_i64(n: &num_bigint::BigInt, p: i64) -> i64 {
     let p_big = p.to_bigint().unwrap();
-    // (n % p_big) is a BigInt. Convert it to u64 (or directly to i64 if safe).
-    // Since p fits into i64 and we are doing modulo p, the result must be < p and fits in i64.
-    let (_, mod_res) = (n % &p_big).to_u64_digits();
-
-    mod_res[0] as i64
+    // mod_floor gives a result in [0, p) even for negative n, and it fits in i64
+    n.mod_floor(&p_big).to_i64().unwrap()
 }
 
 /// Compute base^exp mod p for i64 with u64 intermediate to avoid overflow
@@ -461,7 +458,7 @@ fn siqs_trial_division_parallel(n: BigInt, factor_base: &Arc<Vec<i64>>) -> Optio
 
 /// Computing the first polynomial for the
 /// Self-Initialising Quadratic Sieve
-fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec<Vec<i64>>) -> (Poly, Poly, Vec<BigInt>, Vec<(BigInt, BigInt, BigInt)>) {
+fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec<Vec<i64>>) -> (Poly, Poly, Vec<BigInt>, SieveRoots) {
 
     let mut p_min_i = -1;
     let mut p_max_i = -1;
@@ -530,111 +527,116 @@ fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec
         b_arr.push(&a / q_l * taq);
     }
 
-    let mut b = b_arr.iter().sum::<BigInt>() % &a;
-    let b_orig = b.clone();
-    if 2 * &b > a {
-        b = &a - b;
+    // b = B_1 + ... + B_s satisfies b^2 = n (mod a). It is deliberately not
+    // reduced mod a: the later polynomials are b + 2(+-B_v), and keeping b as
+    // that exact sum is what lets the sieve roots be updated by a single
+    // addition mod p (see siqs_next_poly). |b| <= s*a/2, so this only moves
+    // the centre of the polynomial by at most s/2 sieve positions.
+    let b: BigInt = b_arr.iter().sum();
+    debug_assert!(((&b * &b) - n) % &a == BigInt::zero());
+
+    // Per-prime data that stays fixed for all polynomials with this a:
+    //   root1, root2: x = a^-1 (+-t - b) mod p, where t^2 = n (mod p)
+    //   bainv[j]:     2 * B_j * a^-1 mod p
+    let s = b_arr.len();
+    let mut roots = SieveRoots {
+        root1: vec![NO_ROOT; factor_base.len()],
+        root2: vec![NO_ROOT; factor_base.len()],
+        bainv: vec![vec![0; factor_base.len()]; s],
+    };
+    for (k, &p) in factor_base.iter().enumerate() {
+        let a_mod_p = mod_i64(&a, p);
+        if a_mod_p == 0 {
+            // p divides a: not sieved with this polynomial family
+            continue;
+        }
+        let ainv = mod_exp(a_mod_p, p - 2, p) as u64; // p is prime
+        let t = *mod_squares[k].last().unwrap();
+        let b_mod_p = mod_i64(&b, p);
+        let pu = p as u64;
+        roots.root1[k] = (((t - b_mod_p).rem_euclid(p) as u64 * ainv) % pu) as u32;
+        roots.root2[k] = (((-t - b_mod_p).rem_euclid(p) as u64 * ainv) % pu) as u32;
+        for j in 0..s {
+            let two_bj = (2 * mod_i64(&b_arr[j], p) % p) as u64;
+            roots.bainv[j][k] = ((two_bj * ainv) % pu) as u32;
+        }
     }
 
-    assert!(BigInt::zero() < b);
-    assert!(2 * &b <= a);
-    assert!(((&b * &b) - n) % &a == BigInt::zero());
+    let (g, h) = siqs_make_polys(n, &a, &b);
+    (g, h, b_arr, roots)
+}
 
+/// Marks a factor base prime that divides a, and is therefore not sieved
+const NO_ROOT: u32 = u32::MAX;
+
+/// Sieve roots for the current polynomial, plus the per-a table used to move
+/// them to the next polynomial (Contini's "Bainv" array).
+struct SieveRoots {
+    root1: Vec<u32>,
+    root2: Vec<u32>,
+    bainv: Vec<Vec<u32>>,
+}
+
+/// g(x) = (ax + b)^2 - n and h(x) = ax + b, so that h(x)^2 = g(x) (mod n)
+fn siqs_make_polys(n: &BigInt, a: &BigInt, b: &BigInt) -> (Poly, Poly) {
     let g = Poly {
-        coefficients: vec![&b * &b - n, (BigInt::from(2) * &a * &b).into(), (&a * &a).into()],
+        coefficients: vec![b * b - n, 2 * a * b, a * a],
         a: a.clone(),
-        b: b_orig.into()
+        b: b.clone()
     };
     let h = Poly {
         coefficients: vec![b.clone(), a.clone()],
         a: BigInt::zero(),
         b: BigInt::zero()
     };
-
-    let mut inv = Vec::new();
-    for (i, &p) in factor_base.iter().enumerate() {
-        if &a % p != BigInt::zero() {
-            let big_p = BigInt::from(p);
-            let inverse = BigInt::from(inv_mod(&a, &big_p));
-            let mod_square = &mod_squares[i];
-            inv.push((
-                inverse.clone(),
-                (&inverse * (mod_square[mod_square.len() - 1] - &b)).mod_floor(&big_p),
-                (&inverse * (-mod_square[mod_square.len() - 1] - &b)).mod_floor(&big_p)
-            ))
-        } else {
-            inv.push((BigInt::from(-1), BigInt::from(-1), BigInt::from(-1)));
-        }
-    }
-
-    (g, h, b_arr, inv)
+    (g, h)
 }
 
-/// Compute the (i + 1)-th polynomial for the SIQS
+/// Compute the (i + 1)-th polynomial for the SIQS.
+///
+/// Moving from b to b' = b + 2*z*B_v (z = +-1) shifts every sieve root by
+/// -z * 2*B_v*a^-1 mod p, which is precomputed in roots.bainv, so switching
+/// polynomials costs one addition mod p per root instead of BigInt arithmetic.
 fn siqs_next_poly(
     n: &BigInt,
     factor_base: &Vec<i64>,
     i: i32,
     g: Poly,
     b_arr: &Vec<BigInt>,
-    mod_squares: &Vec<Vec<i64>>,
-    inv_arr: &mut Vec<(BigInt, BigInt, BigInt)>)
+    roots: &mut SieveRoots)
     ->
-    (Poly, Poly, Vec<(BigInt, BigInt, BigInt)>) {
-    
-    // lowest_set_bit finds the position of the least significant 1 in i's binary form
-    let v = i.trailing_zeros() as usize + 1; // trailing_zeros returns 0-based position
+    (Poly, Poly) {
 
-    let power_of_two = BigInt::from(1u64) << v; // 2^v
-    let i_big = BigInt::from(i);
-    let quotient = (&i_big + &power_of_two - BigInt::one()) / &power_of_two; // ceil(i / 2^v)
-    let z = if quotient.mod_floor(&BigInt::from(2u64)) == BigInt::one() {
-        BigInt::from(-1i64)
-    } else {
-        BigInt::one()
-    };
+    // v is the position of the lowest set bit of i, counting from 1
+    let v = i.trailing_zeros() as usize + 1;
+    // z = (-1)^ceil(i / 2^v)
+    let ceil_div = (i + (1 << v) - 1) >> v;
+    let z_positive = ceil_div % 2 == 0;
 
-    // Step 3: Calculate b = (g.b_orig + 2 * z * B[v - 1]) % g.a
-    let two = BigInt::from(2u64);
-    let b_new = (&g.b + &two * &z * &b_arr[v - 1]).mod_floor(&g.a);
+    let two_bv = 2 * &b_arr[v - 1];
+    let b = if z_positive { &g.b + two_bv } else { &g.b - two_bv };
+    debug_assert!(((&b * &b) - n) % &g.a == BigInt::zero(), "b^2 - n must be divisible by a");
 
-    // Step 4: Set a = g.a
-    let a = g.a.clone();
-
-    // Step 5: Adjust b if 2 * b > a
-    let mut b = b_new.clone();
-    if &two * &b > a {
-        b = &a - &b;
-    }
-
-    // Step 6: Verify (b^2 - n) % a == 0
-    let b_squared = &b * &b;
-    let check = (&b_squared - n) % &a;
-    assert!(check.is_zero(), "b^2 - n must be divisible by a");
-
-    let g = Poly {
-        coefficients: vec![b_squared - n, 2 * &a * &b, &a * &a],
-        a: a.clone(),
-        b: b_new
-    };
-    let h = Poly {
-        coefficients: vec![b.clone(), a.clone()],
-        a: BigInt::zero(),
-        b: BigInt::zero()
-    };
-
-    for (i, &p) in factor_base.iter().enumerate() {
-        if &a % p != BigInt::zero() {
-            let big_p = BigInt::from(p);
-            let mod_square = &mod_squares[i];
-            inv_arr[i].1 = (&inv_arr[i].0 * (mod_square[mod_square.len() - 1] - &b)).mod_floor(&big_p);
-            inv_arr[i].2 = (&inv_arr[i].0 * (-mod_square[mod_square.len() - 1] - &b)).mod_floor(&big_p);
+    let delta = &roots.bainv[v - 1];
+    for (k, &p) in factor_base.iter().enumerate() {
+        if roots.root1[k] == NO_ROOT {
+            continue;
+        }
+        let p = p as u32;
+        let d = delta[k];
+        if z_positive {
+            // b grew, so roots move down by d
+            roots.root1[k] = if roots.root1[k] >= d { roots.root1[k] - d } else { roots.root1[k] + p - d };
+            roots.root2[k] = if roots.root2[k] >= d { roots.root2[k] - d } else { roots.root2[k] + p - d };
         } else {
-            inv_arr.push((BigInt::from(-1), BigInt::from(-1), BigInt::from(-1)));
+            let r1 = roots.root1[k] + d;
+            let r2 = roots.root2[k] + d;
+            roots.root1[k] = if r1 >= p { r1 - p } else { r1 };
+            roots.root2[k] = if r2 >= p { r2 - p } else { r2 };
         }
     }
 
-    (g, h, inv_arr.to_vec())
+    siqs_make_polys(n, &g.a, &b)
 }
 
 /// Main sieving function for SIQS
@@ -679,16 +681,16 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
         b: BigInt::from(0)
     };
     let mut b_arr = Vec::new();
-    let mut inv_arr = Vec::new();
+    let mut roots = SieveRoots { root1: Vec::new(), root2: Vec::new(), bainv: Vec::new() };
 
     let mut smooth_numbers = Vec::new();
     let mut csr_matrix: Vec<BTreeSet<usize>> = Vec::new();
 
     while relations_count < expected_relations {
         if poly_num == 0 {
-            (g, h, b_arr, inv_arr) = siqs_first_poly(n, range, factor_base, &mod_squares);
+            (g, h, b_arr, roots) = siqs_first_poly(n, range, factor_base, &mod_squares);
         } else {
-            (g, h, inv_arr) = siqs_next_poly(n, factor_base, poly_num, g, &b_arr, &mod_squares, &mut inv_arr);
+            (g, h) = siqs_next_poly(n, factor_base, poly_num, g, &b_arr, &mut roots);
         }
         poly_num += 1;
 
@@ -698,30 +700,17 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
 
         sieve_arr.fill(0);
         for (i, &p) in factor_base.iter().enumerate() {
-            if inv_arr[i].1 == BigInt::from(-1) || p <= 20 {
+            if roots.root1[i] == NO_ROOT || p <= 20 {
                 continue;
             }
-
             let logp = logs[i];
-            let inv_sol_1 = &inv_arr[i].1.to_i64().unwrap();
-            let i_start_1 = -((range + inv_sol_1) / p);
-            let a_start_1 = inv_sol_1 + &i_start_1 * p;
-            let start_1 = &a_start_1 + &range;
-            let end = 2 * &range + 1;
-
-            for j in (start_1..end).step_by(p as usize) {
-                let cell = &mut sieve_arr[j as usize];
-                *cell = cell.saturating_add(logp);
-            }
-
-            let inv_sol_2 = &inv_arr[i].2.to_i64().unwrap();
-            let i_start_2 = -((range + inv_sol_2) / p);
-            let a_start_2 = inv_sol_2 + i_start_2 * p;
-            let start_2 = a_start_2 + range;
-
-            for j in (start_2..end).step_by(p as usize) {
-                let cell = &mut sieve_arr[j as usize];
-                *cell = cell.saturating_add(logp);
+            for r in [roots.root1[i], roots.root2[i]] {
+                // Index j in the array corresponds to x = j - range; first x = r (mod p)
+                let start = (r as i64 + range).rem_euclid(p) as usize;
+                for j in (start..sieve_arr.len()).step_by(p as usize) {
+                    let cell = &mut sieve_arr[j];
+                    *cell = cell.saturating_add(logp);
+                }
             }
         }
 
@@ -806,13 +795,13 @@ fn siqs_sieve_parallel(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(
         b: BigInt::from(0)
     };
     let mut b_arr = Vec::new();
-    let mut inv_arr = Vec::new();
+    let mut roots = SieveRoots { root1: Vec::new(), root2: Vec::new(), bainv: Vec::new() };
 
     while *relations_count.lock().unwrap() < expected_relations {
         if poly_num == 0 {
-            (g, h, b_arr, inv_arr) = siqs_first_poly(&n_arc, range, &factor_base_arc, &mod_squares_arc);
+            (g, h, b_arr, roots) = siqs_first_poly(&n_arc, range, &factor_base_arc, &mod_squares_arc);
         } else {
-            (g, h, inv_arr) = siqs_next_poly(&n_arc, &factor_base_arc, poly_num, g, &b_arr, &mod_squares_arc, &mut inv_arr);
+            (g, h) = siqs_next_poly(&n_arc, &factor_base_arc, poly_num, g, &b_arr, &mut roots);
         }
         poly_num += 1;
 
@@ -839,27 +828,15 @@ fn siqs_sieve_parallel(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(
                     
                     for &i in indices {
                         let p = factor_base_arc[i];
-                        if inv_arr[i].1 == BigInt::from(-1) || p <= 20 {
+                        if roots.root1[i] == NO_ROOT || p <= 20 {
                             continue;
                         }
-                        
-                        let inv_sol_1 = &inv_arr[i].1.to_i64().unwrap();
-                        let i_start_1 = -((range + inv_sol_1) / p);
-                        let a_start_1 = inv_sol_1 + &i_start_1 * p;
-                        let start_1 = &a_start_1 + &range;
-                        let end = 2 * &range + 1;
-                        
-                        for j in (start_1..end).step_by(p as usize) {
-                            local_results.push((j as usize, logs_arc[i]));
-                        }
-                        
-                        let inv_sol_2 = &inv_arr[i].2.to_i64().unwrap();
-                        let i_start_2 = -((range + inv_sol_2) / p);
-                        let a_start_2 = inv_sol_2 + i_start_2 * p;
-                        let start_2 = a_start_2 + range;
-                        
-                        for j in (start_2..end).step_by(p as usize) {
-                            local_results.push((j as usize, logs_arc[i]));
+                        let end = (2 * range + 1) as usize;
+                        for r in [roots.root1[i], roots.root2[i]] {
+                            let start = (r as i64 + range).rem_euclid(p) as usize;
+                            for j in (start..end).step_by(p as usize) {
+                                local_results.push((j, logs_arc[i]));
+                            }
                         }
                     }
                     
