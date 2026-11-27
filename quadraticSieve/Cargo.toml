@@ -14,5 +14,3 @@ bitvec = "1.0.1"
 rand = "0.8"
 num_cpus = "1.16"
 
-[build]
-rustflags = ["-C", "target-feature=+avx2"]

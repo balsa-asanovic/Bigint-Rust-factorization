@@ -7,7 +7,6 @@ use std::fs::File;
 use std::io::{self, BufWriter, BufReader, Write, BufRead};
 use bitvec::prelude::*;
 use std::time::Instant;
-use std::arch::x86_64::*;
 use num_integer::Roots;
 use rand::Rng;
 use std::sync::Arc;
@@ -1143,90 +1142,84 @@ fn fast_gaussian_elimination_mod2(matrix: &mut Vec<Vec<u8>>) -> Vec<Vec<usize>> 
     solution_vectors
 }
 
-unsafe fn xor_rows_avx2(target: &mut BitVec<u64>, source: &BitVec<u64>) {
-    let len = target.len();
-    
-
-    let chunks = len / 256;
-    // let remainder = len % 256;
-
-    for i in 0..chunks {
-        // Load 256 bits (4 x u64) from each slice.
-        let ptr_target = target.as_bitptr().pointer().add(i * 4) as *mut __m256i;
-        let ptr_source = source.as_bitptr().pointer().add(i * 4) as *const __m256i;
-        let a = _mm256_loadu_si256(ptr_target);
-        let b = _mm256_loadu_si256(ptr_source);
-        // Compute the XOR.
-        let r = _mm256_xor_si256(a, b);
-        // Store the result back.
-        _mm256_storeu_si256(ptr_target, r);
+/// x ^= y over whole u64 words. A plain loop like this is auto-vectorised by
+/// the compiler, and unlike a 256-bit-chunk version it covers every word.
+fn xor_words(x: &mut [u64], y: &[u64]) {
+    for (a, b) in x.iter_mut().zip(y) {
+        *a ^= *b;
     }
 }
 
-fn fast_gaussian_elimination_mod2_bitmode(matrix: &mut Vec<BitVec<u64>>, smooth_numbers: &[(BigInt, BigInt, Vec<u8>)], factor_base: &Vec<i64>, n: &BigInt, csr_matrix: &Vec<BTreeSet<usize>>) -> Option<(BigInt, BigInt)> {
-    let mut marks = vec![false; matrix.len()];
-
-    let mut rows = matrix.len();
-    let mut cols = matrix[0].len();
-    let mut transpose: Vec<BitVec<u64>> = vec![BitVec::repeat(false, rows); cols];
-
-    // _print_bit_matrix(matrix);
+/// Gaussian elimination over GF(2), after Koç and Arachchige,
+/// "A fast algorithm for Gaussian elimination over GF(2)":
+/// https://www.cs.umd.edu/~gasarch/TOPICS/factoring/fastgauss.pdf
+///
+/// `csr_matrix[r]` holds the columns (factor base indices, plus the sign
+/// column) with an odd exponent in relation r; `num_cols` is the number of
+/// columns. The matrix is stored transposed, one bit row per column of the
+/// exponent matrix with one bit per relation, packed into u64 words.
+///
+/// For each column, its first set relation becomes the pivot and the column
+/// row is added to every other column row that has that relation set. Each
+/// relation that never becomes a pivot (a "free" relation) then gives a
+/// dependency: itself plus the pivot relation of every column row in which
+/// it is set. Dependencies are tried in turn until one gives a factor.
+fn fast_gaussian_elimination_mod2_bitmode(smooth_numbers: &[(BigInt, BigInt, Vec<u8>)], factor_base: &Vec<i64>, n: &BigInt, csr_matrix: &Vec<BTreeSet<usize>>, num_cols: usize) -> Option<(BigInt, BigInt)> {
+    let num_relations = csr_matrix.len();
+    let words = (num_relations + 63) / 64;
 
     println!("Transposing the matrix");
-
-    // Transpose the matrix to allow column operations
-    for (i, row) in csr_matrix.iter().enumerate() {
+    let mut transpose: Vec<Vec<u64>> = vec![vec![0u64; words]; num_cols];
+    for (r, row) in csr_matrix.iter().enumerate() {
         for &col in row.iter() {
-            transpose[col].set(i, true);
+            transpose[col][r / 64] |= 1u64 << (r % 64);
         }
     }
 
-    rows = cols;
-    cols = matrix.len();
+    let bit = |row: &[u64], r: usize| (row[r / 64] >> (r % 64)) & 1 == 1;
 
     println!("Started column operations for Gaussian elimination");
     let start = Instant::now();
-    for i in 0..rows {
-        let first_one = transpose[i].leading_zeros();
-        if first_one < cols {
-            marks[first_one] = true;
+    // pivot[c] = relation chosen as pivot for column row c, if any
+    let mut pivot: Vec<Option<usize>> = vec![None; num_cols];
+    let mut is_pivot = vec![false; num_relations];
+    let mut pivot_row = vec![0u64; words];
+    for c in 0..num_cols {
+        // First set bit of this column row = its pivot relation
+        let Some(w) = transpose[c].iter().position(|&x| x != 0) else { continue };
+        let r = w * 64 + transpose[c][w].trailing_zeros() as usize;
+        pivot[c] = Some(r);
+        is_pivot[r] = true;
 
-            for k in (0..i).chain(i + 1..rows) {
-                if transpose[k][first_one] {
-                    let row = transpose[i].clone();
-                    // transpose[k] ^= &row;
-                    unsafe { xor_rows_avx2(&mut transpose[k], &row) };
-                }
+        // Copy the pivot row once, then clear relation r from all other rows
+        pivot_row.copy_from_slice(&transpose[c]);
+        for (k, row) in transpose.iter_mut().enumerate() {
+            if k != c && bit(row, r) {
+                xor_words(row, &pivot_row);
             }
         }
     }
-    let duration = start.elapsed();
-    println!("Column operations done in {:?}", duration);
+    println!("Column operations done in {:?}", start.elapsed());
 
-    let start1 = Instant::now();
-    for i in 0..marks.len() {
-        if !marks[i] {
-            let mut solution_vector = vec![0; cols];
-            solution_vector[i] = 1;
-            for n in 0..cols {
-                if marks[n] {
-                    for m in 0..rows {
-                        if transpose[m][n] && transpose[m][i] {
-                            solution_vector[n] = 1;
-                            break;
-                        }
-                    }
+    let start = Instant::now();
+    let mut tried = 0;
+    for free in (0..num_relations).filter(|&r| !is_pivot[r]) {
+        let mut dependency = vec![free];
+        for c in 0..num_cols {
+            if let Some(p) = pivot[c] {
+                if bit(&transpose[c], free) {
+                    dependency.push(p);
                 }
             }
+        }
+        tried += 1;
 
-            if let Some((factor1, factor2)) = find_factors_from_dependencies(&smooth_numbers, &factor_base, &solution_vector, &n) {
-                println!("Finding solution vector for successful factorization took {:?}", start1.elapsed());
-                return Some((factor1, factor2));
-            }
+        if let Some((factor1, factor2)) = find_factors_from_dependencies(smooth_numbers, factor_base, &dependency, n) {
+            println!("Found a factor after trying {} dependencies in {:?}", tried, start.elapsed());
+            return Some((factor1, factor2));
         }
     }
-    let duration1 = start1.elapsed();
-    println!("Adding solution vectors done in {:?}", duration1);
+    println!("Tried all {} dependencies in {:?} without a factor", tried, start.elapsed());
 
     None
 }
@@ -1513,44 +1506,39 @@ fn gaussian_elimination_mod2_csr(csr_matrix: &mut Vec<BTreeSet<usize>>, factor_b
     None
 }
 
+/// Given a dependency (indices of relations u_i^2 = v_i (mod n) whose exponent
+/// vectors sum to all-even), compute x = prod u_i and y = sqrt(prod v_i), both
+/// mod n, and try gcd(x +- y, n).
 fn find_factors_from_dependencies(
     smooth_numbers: &[(BigInt, BigInt, Vec<u8>)],
     factor_base: &Vec<i64>,
-    solution_vector: &Vec<usize>,
+    dependency: &[usize],
     n: &BigInt,
 ) -> Option<(BigInt, BigInt)> {
-    let mut x = BigInt::one();
-    // let mut y = BigInt::one();
-    
-    // println!("Trying to find factors using dependecy");
-    // println!("Multiplying smooth numbers based on the dependecy vector");
     // Exponent vectors may carry one extra entry past the factor base (the sign).
     // A dependency makes every entry even, including the sign, so the product of
     // the v's is a positive square and only the prime entries are used below.
-    let mut product = vec![0u16; factor_base.len() + 1];
+    let mut product = vec![0u32; factor_base.len() + 1];
 
-    for i in 0..solution_vector.len() {
-        if solution_vector[i] == 1 {
-            let (ref xi, _, ref exponent_vector) = smooth_numbers[i];
-
-            for (i, exponent) in exponent_vector.iter().enumerate() {
-                product[i] += *exponent as u16;
-            }
-            x = x * xi;
+    let mut x = BigInt::one();
+    for &i in dependency {
+        let (ref xi, _, ref exponent_vector) = smooth_numbers[i];
+        for (j, exponent) in exponent_vector.iter().enumerate() {
+            product[j] += *exponent as u32;
         }
+        x = (x * xi).mod_floor(n);
     }
 
-    // we are halving all the exponents to take square root of y
+    // Halve all the exponents to take the square root of y
     let mut sqrt_y: BigInt = BigInt::one();
     for i in 0..factor_base.len() {
-        product[i] /= 2;
-        
+        debug_assert!(product[i] % 2 == 0, "dependency has an odd exponent");
         if product[i] > 0 {
-            for _ in 0..product[i] {
-                sqrt_y *= factor_base[i];
-            }
+            let p_pow = BigInt::from(factor_base[i]).modpow(&BigInt::from(product[i] / 2), n);
+            sqrt_y = (sqrt_y * p_pow).mod_floor(n);
         }
     }
+    debug_assert!(product[factor_base.len()] % 2 == 0, "dependency has an odd sign");
 
     // GCD computation (could be extracted to a separate function)
     let gcd = |a: &BigInt, b: &BigInt| -> BigInt {
@@ -1651,12 +1639,15 @@ fn quadratic_sieve(n: BigInt) -> Option<(BigInt, BigInt)> {
         return None;
     }
     println!("Generated {:?} smooth numbers", smooth_numbers.len());
+    let distinct_v: HashSet<&BigInt> = smooth_numbers.iter().map(|(_, v, _)| v).collect();
+    println!("Duplicate relations (same g(x)): {}", smooth_numbers.len() - distinct_v.len());
 
     // One column per factor base prime plus one for the sign (-1)
-    let mut exponent_matrix: Vec<BitVec<u64>> = vec![BitVec::repeat(false, factor_base.len() + 1); smooth_numbers.len()];
+    let num_cols = factor_base.len() + 1;
     let start_gauss = Instant::now();
-    if let Some((factor1, factor2)) = fast_gaussian_elimination_mod2_bitmode(&mut exponent_matrix, &smooth_numbers, &factor_base, &n, &csr_matrix) {
-        println!("Gaussian took {:?}", start_gauss.elapsed());
+    let result = fast_gaussian_elimination_mod2_bitmode(&smooth_numbers, &factor_base, &n, &csr_matrix, num_cols);
+    println!("Gaussian took {:?}", start_gauss.elapsed());
+    if let Some((factor1, factor2)) = result {
         return Some((factor1, factor2));
     }
 
