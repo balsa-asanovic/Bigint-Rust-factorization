@@ -417,7 +417,13 @@ fn siqs_choose_parameters(d: usize) -> (usize, i64) {
 /// The sign is treated as an extra "prime" -1 stored at index
 /// `factor_base.len()` (one past the last prime), so negative values of
 /// g(x) are valid relations instead of being discarded.
-fn siqs_trial_division(mut n: BigInt, factor_base: &Vec<i64>) -> Option<(Vec<u8>, BTreeSet<usize>)> {
+///
+/// `n` must be g(x) for the current polynomial and `roots` its sieve roots.
+/// A prime p divides g(x) exactly when x = root1 or root2 (mod p), or when
+/// p divides a (then p | b^2 - n, so p divides every g(x)). Only those primes
+/// are divided out, so the BigInt work is proportional to the number of prime
+/// factors, not to the size of the factor base.
+fn siqs_trial_division(mut n: BigInt, factor_base: &[i64], roots: &SieveRoots, x: i64) -> Option<(Vec<u8>, BTreeSet<usize>)> {
 
     let sign_index = factor_base.len();
     let mut factor_exponents: Vec<u8> = vec![0; factor_base.len() + 1];
@@ -430,30 +436,39 @@ fn siqs_trial_division(mut n: BigInt, factor_base: &Vec<i64>) -> Option<(Vec<u8>
     }
 
     for (i, &p) in factor_base.iter().enumerate() {
-        if &n % p == BigInt::zero() {
-            let mut exp = 0u8;
-            while &n % p == BigInt::zero() {
-                n = n / p;
-                exp += 1;
-            }
-            factor_exponents[i] = exp;
-
-            if exp % 2 != 0 {
-                factor_indices.insert(i);
-            }
+        let r1 = roots.root1[i];
+        let divides = if r1 == NO_ROOT {
+            true
+        } else {
+            let x_mod_p = x.rem_euclid(p) as u32;
+            x_mod_p == r1 || x_mod_p == roots.root2[i]
+        };
+        if !divides {
+            continue;
         }
 
-        if n == BigInt::one() {
+        let p_big = BigInt::from(p);
+        let mut exp = 0u8;
+        loop {
+            let (quotient, remainder) = n.div_rem(&p_big);
+            if !remainder.is_zero() {
+                break;
+            }
+            n = quotient;
+            exp += 1;
+        }
+        debug_assert!(exp > 0, "root test said {} divides g({})", p, x);
+        factor_exponents[i] = exp;
+        if exp % 2 != 0 {
+            factor_indices.insert(i);
+        }
+
+        if n.is_one() {
             return Some((factor_exponents, factor_indices));
         }
     }
 
     None
-}
-
-/// Modified trial division that can be called in parallel
-fn siqs_trial_division_parallel(n: BigInt, factor_base: &Arc<Vec<i64>>) -> Option<(Vec<u8>, BTreeSet<usize>)> {
-    siqs_trial_division(n, factor_base)
 }
 
 /// Computing the first polynomial for the
@@ -723,7 +738,7 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
                 // println!("val = {}", val);
                 // println!("threshold = {:?}", limit);
 
-                if let Some((factor_exponents, factor_indices)) = siqs_trial_division(gx.clone(), factor_base) {
+                if let Some((factor_exponents, factor_indices)) = siqs_trial_division(gx.clone(), factor_base, &roots, x) {
                     let u = eval_poly(&h.coefficients, x);
                     // println!("gx = {}", gx);
                     let v = gx;
@@ -873,7 +888,7 @@ fn siqs_sieve_parallel(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(
                         let gx = eval_poly(&g_arc.coefficients, x);
                         
                         // Using the trial division function with the shared factor_base_arc
-                        if let Some((factor_exponents, factor_indices)) = siqs_trial_division_parallel(gx.clone(), &factor_base_arc) {
+                        if let Some((factor_exponents, factor_indices)) = siqs_trial_division(gx.clone(), &factor_base_arc, &roots, x) {
                             let u = eval_poly(&h_arc.coefficients, x);
                             let v = gx;
                             
