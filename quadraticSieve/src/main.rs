@@ -651,10 +651,20 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
         mod_squares.push(solutions);
     }
 
-    let mut logs = vec![0; factor_base.len()];
+    // The sieve array holds sums of rounded log2(p), not the values g(x)
+    // themselves. Those sums are bounded by about log2(M * sqrt(n)), roughly
+    // 150 for an 80-digit n, so a u8 is enough (saturating on overflow).
+    let mut logs = vec![0u8; factor_base.len()];
     for (i, &p) in factor_base.iter().enumerate() {
-        logs[i] = (p as f64).log2().round() as i64;
+        logs[i] = (p as f64).log2().round() as u8;
     }
+
+    // A position is a candidate when its log sum reaches this threshold.
+    // It depends only on n and the interval, so compute it once.
+    let limit: u8 = ((range * n.sqrt()).bits() - 1 - 25).min(u8::MAX as u64) as u8;
+
+    // Reused for every polynomial instead of being reallocated
+    let mut sieve_arr: Vec<u8> = vec![0; 2 * range as usize + 1];
 
     let mut relations_count = 0;
     let mut poly_num = 0;
@@ -686,12 +696,13 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
             poly_num = 0;
         }
 
-        let mut sieve_arr: Vec<BigInt> = vec![BigInt::zero(); 2 * range as usize + 1];
+        sieve_arr.fill(0);
         for (i, &p) in factor_base.iter().enumerate() {
             if inv_arr[i].1 == BigInt::from(-1) || p <= 20 {
                 continue;
             }
 
+            let logp = logs[i];
             let inv_sol_1 = &inv_arr[i].1.to_i64().unwrap();
             let i_start_1 = -((range + inv_sol_1) / p);
             let a_start_1 = inv_sol_1 + &i_start_1 * p;
@@ -699,7 +710,8 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
             let end = 2 * &range + 1;
 
             for j in (start_1..end).step_by(p as usize) {
-                sieve_arr[j as usize] += logs[i];
+                let cell = &mut sieve_arr[j as usize];
+                *cell = cell.saturating_add(logp);
             }
 
             let inv_sol_2 = &inv_arr[i].2.to_i64().unwrap();
@@ -708,15 +720,13 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
             let start_2 = a_start_2 + range;
 
             for j in (start_2..end).step_by(p as usize) {
-                sieve_arr[j as usize] += logs[i];
+                let cell = &mut sieve_arr[j as usize];
+                *cell = cell.saturating_add(logp);
             }
         }
 
-        let sqrt_n = n.sqrt();
-        let limit = (range * sqrt_n).bits() - 1 - 25;
-
-        for (i, val) in sieve_arr.iter().enumerate() {
-            if val >= &BigInt::from(limit) {
+        for (i, &val) in sieve_arr.iter().enumerate() {
+            if val >= limit {
                 let x = i as i64 - range;
                 let gx = eval_poly(&g.coefficients, x);
 
@@ -769,10 +779,11 @@ fn siqs_sieve_parallel(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(
         mod_squares.push(solutions);
     }
 
-    let mut logs = vec![0; factor_base.len()];
+    let mut logs = vec![0u8; factor_base.len()];
     for (i, &p) in factor_base.iter().enumerate() {
-        logs[i] = (p as f64).log2().round() as i64;
+        logs[i] = (p as f64).log2().round() as u8;
     }
+    let limit: u8 = ((range * n.sqrt()).bits() - 1 - 25).min(u8::MAX as u64) as u8;
 
     let n_arc = Arc::new(n.clone());
     let factor_base_arc = Arc::new(factor_base.clone());
@@ -811,7 +822,7 @@ fn siqs_sieve_parallel(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(
 
         // Create sieve array in parallel
         let sieve_arr = {
-            let mut sieve_arr: Vec<BigInt> = vec![BigInt::zero(); 2 * range as usize + 1];
+            let mut sieve_arr: Vec<u8> = vec![0; 2 * range as usize + 1];
             
             // Split factor base into chunks for parallelization
             let chunk_size = (factor_base_arc.len() / num_threads).max(1);
@@ -822,7 +833,7 @@ fn siqs_sieve_parallel(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(
                 .map(|chunk| chunk.to_vec())
                 .collect();
                 
-            let sieve_results: Vec<Vec<(usize, BigInt)>> = sieve_chunks.par_iter()
+            let sieve_results: Vec<Vec<(usize, u8)>> = sieve_chunks.par_iter()
                 .map(|indices| {
                     let mut local_results = Vec::new();
                     
@@ -839,7 +850,7 @@ fn siqs_sieve_parallel(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(
                         let end = 2 * &range + 1;
                         
                         for j in (start_1..end).step_by(p as usize) {
-                            local_results.push((j as usize, logs_arc[i].clone().into()));
+                            local_results.push((j as usize, logs_arc[i]));
                         }
                         
                         let inv_sol_2 = &inv_arr[i].2.to_i64().unwrap();
@@ -848,7 +859,7 @@ fn siqs_sieve_parallel(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(
                         let start_2 = a_start_2 + range;
                         
                         for j in (start_2..end).step_by(p as usize) {
-                            local_results.push((j as usize, logs_arc[i].clone().into()));
+                            local_results.push((j as usize, logs_arc[i]));
                         }
                     }
                     
@@ -860,7 +871,7 @@ fn siqs_sieve_parallel(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(
             for chunk_results in sieve_results {
                 for (idx, value) in chunk_results {
                     if idx < sieve_arr.len() {
-                        sieve_arr[idx] += value;
+                        sieve_arr[idx] = sieve_arr[idx].saturating_add(value);
                     }
                 }
             }
@@ -868,9 +879,6 @@ fn siqs_sieve_parallel(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(
             sieve_arr
         };
 
-        let sqrt_n = n_arc.sqrt();
-        let limit = (range * sqrt_n).bits() - 1 - 25;
-        
         let g_arc = Arc::new(g.clone());
         let h_arc = Arc::new(h.clone());
         
@@ -883,8 +891,7 @@ fn siqs_sieve_parallel(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(
                 let mut local_csr = Vec::new();
                 
                 for &i in chunk {
-                    let val = &sieve_arr[i];
-                    if val >= &BigInt::from(limit) {
+                    if sieve_arr[i] >= limit {
                         let x = i as i64 - range;
                         let gx = eval_poly(&g_arc.coefficients, x);
                         
