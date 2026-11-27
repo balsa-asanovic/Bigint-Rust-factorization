@@ -1165,360 +1165,244 @@ fn xor_words(x: &mut [u64], y: &[u64]) {
     }
 }
 
-/// Gaussian elimination over GF(2), after Koç and Arachchige,
+/// Finds dependencies of a GF(2) matrix: sets of rows that sum to zero.
+/// Gaussian elimination after Koç and Arachchige,
 /// "A fast algorithm for Gaussian elimination over GF(2)":
 /// https://www.cs.umd.edu/~gasarch/TOPICS/factoring/fastgauss.pdf
 ///
-/// `csr_matrix[r]` holds the columns (factor base indices, plus the sign
-/// column) with an odd exponent in relation r; `num_cols` is the number of
-/// columns. The matrix is stored transposed, one bit row per column of the
-/// exponent matrix with one bit per relation, packed into u64 words.
+/// `rows[r]` lists the columns (in `0..num_cols`) set in row r. The matrix is
+/// stored transposed, one bit row per column with one bit per row, packed
+/// into u64 words.
 ///
-/// For each column, its first set relation becomes the pivot and the column
-/// row is added to every other column row that has that relation set. Each
-/// relation that never becomes a pivot (a "free" relation) then gives a
-/// dependency: itself plus the pivot relation of every column row in which
-/// it is set. Dependencies are tried in turn until one gives a factor.
-fn fast_gaussian_elimination_mod2_bitmode(smooth_numbers: &[(BigInt, BigInt, Vec<u8>)], factor_base: &Vec<i64>, n: &BigInt, csr_matrix: &Vec<BTreeSet<usize>>, num_cols: usize) -> Option<(BigInt, BigInt)> {
-    let num_relations = csr_matrix.len();
-    let words = (num_relations + 63) / 64;
+/// For each column, its first set row becomes the pivot and the column is
+/// added to every other column that has that row set. Each row that never
+/// becomes a pivot (a "free" row) then gives a dependency: itself plus the
+/// pivot row of every column in which it is set.
+fn gf2_dependencies(rows: &[Vec<usize>], num_cols: usize) -> Vec<Vec<usize>> {
+    let num_rows = rows.len();
+    let words = (num_rows + 63) / 64;
 
-    println!("Transposing the matrix");
     let mut transpose: Vec<Vec<u64>> = vec![vec![0u64; words]; num_cols];
-    for (r, row) in csr_matrix.iter().enumerate() {
-        for &col in row.iter() {
-            transpose[col][r / 64] |= 1u64 << (r % 64);
+    for (r, row) in rows.iter().enumerate() {
+        for &col in row {
+            transpose[col][r / 64] ^= 1u64 << (r % 64);
         }
     }
 
     let bit = |row: &[u64], r: usize| (row[r / 64] >> (r % 64)) & 1 == 1;
 
-    println!("Started column operations for Gaussian elimination");
-    let start = Instant::now();
-    // pivot[c] = relation chosen as pivot for column row c, if any
+    // pivot[c] = row chosen as pivot for column c, if any
     let mut pivot: Vec<Option<usize>> = vec![None; num_cols];
-    let mut is_pivot = vec![false; num_relations];
+    let mut is_pivot = vec![false; num_rows];
     let mut pivot_row = vec![0u64; words];
     for c in 0..num_cols {
-        // First set bit of this column row = its pivot relation
+        // First set bit of this column = its pivot row
         let Some(w) = transpose[c].iter().position(|&x| x != 0) else { continue };
         let r = w * 64 + transpose[c][w].trailing_zeros() as usize;
         pivot[c] = Some(r);
         is_pivot[r] = true;
 
-        // Copy the pivot row once, then clear relation r from all other rows
+        // Copy the pivot column once, then clear row r from all other columns
         pivot_row.copy_from_slice(&transpose[c]);
-        for (k, row) in transpose.iter_mut().enumerate() {
-            if k != c && bit(row, r) {
-                xor_words(row, &pivot_row);
+        for (k, col) in transpose.iter_mut().enumerate() {
+            if k != c && bit(col, r) {
+                xor_words(col, &pivot_row);
             }
         }
     }
-    println!("Column operations done in {:?}", start.elapsed());
 
-    let start = Instant::now();
-    let mut tried = 0;
-    for free in (0..num_relations).filter(|&r| !is_pivot[r]) {
-        let mut dependency = vec![free];
-        for c in 0..num_cols {
-            if let Some(p) = pivot[c] {
-                if bit(&transpose[c], free) {
-                    dependency.push(p);
-                }
-            }
-        }
-        tried += 1;
-
-        if let Some((factor1, factor2)) = find_factors_from_dependencies(smooth_numbers, factor_base, &dependency, n) {
-            println!("Found a factor after trying {} dependencies in {:?}", tried, start.elapsed());
-            return Some((factor1, factor2));
-        }
-    }
-    println!("Tried all {} dependencies in {:?} without a factor", tried, start.elapsed());
-
-    None
-}
-
-fn csr_to_csc(csr_matrix: &Vec<BTreeSet<usize>>, cols: &usize) -> Vec<BTreeSet<usize>> {
-    let mut csc_matrix: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); *cols];
-
-    for (i, row) in csr_matrix.iter().enumerate() {
-        for &val in row.iter() {
-            csc_matrix[val].insert(i);
-        }
-    }
-
-    csc_matrix
-}
-
-fn csc_to_csr(csc_matrix: &Vec<BTreeSet<usize>>, rows: &usize) -> Vec<BTreeSet<usize>> {
-    let mut csr_matrix: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); *rows];
-
-    for (i, col) in csc_matrix.iter().enumerate() {
-        for &val in col.iter() {
-            csr_matrix[val].insert(i);
-        }
-    }
-
-    csr_matrix
-}
-
-/// Matrix reduction based on a paper:
-/// Reduction of Huge, Sparse Matrices over Finite Fields Via Created Catastrophes
-/// By Carl Pomerance and J. W. Smith
-/// https://math.dartmouth.edu/~carlp/PDF/paper86.pdf
-/// The implementation is not used. It is both incomplete and in parts probably incorrect.
-fn matrix_reduction(csr_matrix: &Vec<BTreeSet<usize>>, rows: &usize, cols: &usize) -> Option<(Vec<BTreeSet<usize>>, Vec<BTreeSet<usize>>, Vec<(usize, usize)>)> {
-
-    // Creating compressed sparse column (CSC) from compressed sparse row (CSR)
-    println!("Creating CSC from CSR");
-    let csc_matrix: Vec<BTreeSet<usize>> = csr_to_csc(csr_matrix, &cols);
-
-    let mut csr_matrix_copy = csr_matrix.clone();
-    let mut csc_matrix_copy = csc_matrix.clone();
-    
-    let mut csc_matrix_inactive: Vec<BTreeSet<usize>> = Vec::new();
-
-    let mut active_columns_remaining = true;
-
-    // Percentage which designates how much of columns to declare as inactive
-    let mut percentage = 0.05;
-    let mut inactive_columns: Vec<usize> = Vec::new();
-    let mut deleted_rows: Vec<usize> = Vec::new();
-    let mut row_additions: Vec<(usize, usize)> = Vec::new();
-
-    while active_columns_remaining {
-        active_columns_remaining = false;
-        // Eliminating rows and columns of the sparse matrix
-		// Based on paper https://math.dartmouth.edu/~carlp/PDF/paper86.pdf
-	
-		// Step 0 - Declare 5% of heaviest columns as inactive
-		println!("Starting step 0 - removing {}% of the heaviest columns", percentage*100.0);
-		// Calculate the weight of each column
-		let mut sizes: Vec<(usize, usize)> = csc_matrix_copy
-			.iter()
-			.enumerate()
-			.map(|(index, column)| (index, column.len()))
-			.collect();
-
-		sizes.sort_by(|a, b| b.1.cmp(&a.1));
-	
-		let count_to_remove = (percentage * (sizes.len() as f64)).ceil() as usize;
-	
-		for i in (0..count_to_remove).rev() {
-			for &val in csc_matrix_copy[sizes[i].0].iter() {
-				csr_matrix_copy[val].remove(&sizes[i].0);
-			}
-			
-			// Here we are only emptying the columns to remove
-			// If we remove columns the indicies will get shifted
-			csc_matrix_copy[sizes[i].0].clear();
-			inactive_columns.push(sizes[i].0);
-		}
-	
-		let mut i = 0;
-		let mut deleted = true;
-		let mut ejected_excess_rows;
-
-		println!("Step 1 and 2 - Ejecting columns of weight 0 and 1");
-		println!("Step 3 - Ejecting excess rows");
-		loop {
-			// Step 1 - Eject columns of weight 0
-			// Step 2 - Eject columns of weight 1 and corresponding row
-			while deleted {
-				deleted = false;
-		
-                i = 0;
-				while i < csc_matrix_copy.len() {
-		
-					if csc_matrix_copy[i].len() == 0 {
-						// csc_matrix_copy.remove(i);
-						// deleted = true;
-						i += 1;
-					} else if csc_matrix_copy[i].len() == 1 {
-						let column_copy = csc_matrix_copy[i].clone();
-						for &col_val in column_copy.iter() {
-							for &row_val in csr_matrix_copy[col_val].iter() {
-								csc_matrix_copy[row_val].remove(&col_val);
-							}
-			
-							// csr_matrix_copy.remove(col_val);
-							csr_matrix_copy[col_val].clear();
-							deleted_rows.push(col_val);
-						}
-		
-						// csc_matrix_copy.remove(i);
-						csc_matrix_copy[i].clear();
-						deleted = true;
-					} else {
-						i += 1;
-					}
-				}
-			}
-	
-			// Step 3 - Eject excess rows
-			ejected_excess_rows = false;
-			let number_of_rows = csr_matrix_copy.iter().filter(|set| !set.is_empty()).count();
-			let number_of_cols = csc_matrix_copy.iter().filter(|set| !set.is_empty()).count();
-			if number_of_rows > number_of_cols + 10 {
-				let mut row_sizes: Vec<(usize, usize)> = csr_matrix_copy
-					.iter()
-					.enumerate()
-					.map(|(index, row)| (index, row.len()))
-					.collect();
-		
-				row_sizes.sort_by(|a, b| b.1.cmp(&a.1));
-		
-				let count_rows_to_remove = number_of_rows - number_of_cols - 10;
-		
-				let row_indicies_to_remove: Vec<usize> = row_sizes.iter().take(count_rows_to_remove).map(|(i, _)| *i).collect();
-		
-				for &row_index in row_indicies_to_remove.iter() {
-					for &val in csr_matrix_copy[row_index].iter() {
-						csc_matrix_copy[val].remove(&row_index);
-					}
-				}
-
-				for (i, row) in csr_matrix_copy.iter_mut().enumerate() {
-					if row_indicies_to_remove.contains(&i) {
-						row.clear(); // Empty the BTreeSet at index `i`
-						deleted_rows.push(i);
-					}
-				}
-	
-				ejected_excess_rows = true;
-			}
-            
-			if !deleted && !ejected_excess_rows {
-				break;
-			}
-		}
-	
-		// Step 4 - Use rows of weight 1 to eliminate corresponding column
-        // Here we essentially add this row to all rows where in the
-        // corresponidng column we have a non-zero element
-        // lack implementation    
-	
-		println!("Step 4 - Eliminating rows with weight 1");
-		deleted = true;
-		while deleted {
-			deleted = false;
-			i = 0;
-			while i < csr_matrix_copy.len() {
-				if csr_matrix_copy[i].len() == 1 {
-					if let Some(&col_index) = csr_matrix_copy[i].first() {
-						for &row_index in csc_matrix_copy[col_index].iter() {
-							csr_matrix_copy[row_index].remove(&col_index);
-
-                            if i != row_index {
-                                row_additions.push((i, row_index));
-                            }
-						}
-	
-						csc_matrix_copy[col_index].clear();
-					}
-	
-					csr_matrix_copy[i].clear();
-					deleted_rows.push(i);
-					deleted = true;
-				}
-				i += 1;
-			}
-		}
-	
-		for col in csc_matrix_copy.iter() {
-			if col.len() > 0 {
-				active_columns_remaining = true;
-                percentage = 0.001;
-			}
-		}
-    }
-
-    inactive_columns.sort();
-	for i in 0..inactive_columns.len() {
-		csc_matrix_inactive.push(csc_matrix[inactive_columns[i]].clone());
-    }
-	
-	let mut csr_matrix_inactive = csc_to_csr(&csc_matrix_inactive, &rows);
-
-    println!("Repeating row operations on the inactive part");
-
-    for (row1, row2) in row_additions.iter() {
-        csr_matrix_inactive[*row2] = csr_matrix_inactive[*row2].symmetric_difference(&csr_matrix_inactive[*row1]).cloned().collect();
-    }
-
-    csc_matrix_inactive = csr_to_csc(&csr_matrix_inactive, &cols);
-
-    // Now we preform the recorded operations on the inactive part
-    for &deleted_row in deleted_rows.iter() {
-        for &col_index in csr_matrix_inactive[deleted_row].iter() {
-            csc_matrix_inactive[col_index].remove(&deleted_row);
-        }
-
-          csr_matrix_inactive[deleted_row].clear();
-    }
-
-    // csr_matrix_inactive.retain(|row| !row.is_empty());
-    // csc_matrix_inactive.retain(|col| !col.is_empty());
-
-    Some((csc_matrix_inactive, csr_matrix_inactive, row_additions))
-}
-
-/// Gaussian elimination for matrix in CSR format
-fn gaussian_elimination_mod2_csr(csr_matrix: &mut Vec<BTreeSet<usize>>, factor_base_length: &usize, smooth_numbers: &[(BigInt, BigInt)], n: &BigInt) -> Option<(BigInt, BigInt)> {
-    let rows = smooth_numbers.len();
-    let cols = factor_base_length;
-
-    let (mut csc_matrix_inactive, mut csr_matrix_inactive, row_additions) = match matrix_reduction(csr_matrix, &rows, &cols) {
-        Some((csc, csr, row_additions)) => (csc, csr, row_additions),
-        None => return None,
-    };
-
-    let mut marks = vec![false; csr_matrix_inactive.len()];
-
-    println!("Starting column operations");
-    let start = Instant::now();
-    for i in 0..csc_matrix_inactive.len() {
-        let column = csc_matrix_inactive[i].clone();
-        if let Some(&non_zero) = column.first() {
-            marks[non_zero] = true;
-
-            for j in 0..csc_matrix_inactive.len() {
-                if j != i {
-                    if csc_matrix_inactive[j].contains(&non_zero) {
-                        let new_column: BTreeSet<usize> = csc_matrix_inactive[j].symmetric_difference(&column).cloned().collect();
-                        csc_matrix_inactive[j] = new_column;
+    (0..num_rows)
+        .filter(|&r| !is_pivot[r])
+        .map(|free| {
+            let mut dependency = vec![free];
+            for c in 0..num_cols {
+                if let Some(p) = pivot[c] {
+                    if bit(&transpose[c], free) {
+                        dependency.push(p);
                     }
                 }
             }
+            dependency
+        })
+        .collect()
+}
+
+/// Symmetric difference (sum over GF(2)) of two sorted index lists.
+fn sym_diff(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] < b[j] {
+            out.push(a[i]);
+            i += 1;
+        } else if a[i] > b[j] {
+            out.push(b[j]);
+            j += 1;
+        } else {
+            i += 1;
+            j += 1;
         }
     }
-    let duration = start.elapsed();
-    println!("Finished column operations in {:?}", duration);
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
 
-    csr_matrix_inactive = csc_to_csr(&csc_matrix_inactive, &rows);
+/// The matrix left over by structured Gaussian elimination.
+struct ReducedMatrix {
+    /// Columns (renumbered to `0..num_cols`) set in each remaining row.
+    rows: Vec<Vec<usize>>,
+    /// For each remaining row, the original relations whose sum it is.
+    compositions: Vec<Vec<usize>>,
+    num_cols: usize,
+}
 
-    for (row_num, mark) in marks.iter().enumerate() {
-        let mut dependecy_set: HashSet<usize> = HashSet::new();
-        if !mark && csr_matrix_inactive[row_num].len() > 0 {
-            dependecy_set.insert(row_num);
-            for i in 0..csc_matrix_inactive.len() {
-                if csc_matrix_inactive[i].contains(&row_num) {
-                    dependecy_set.extend(
-                        csc_matrix_inactive[i]
-                            .iter()
-                            .filter(|&&element| marks[element])
-                    );
+impl ReducedMatrix {
+    /// Turns a dependency of the reduced rows into one of the original relations.
+    fn expand(&self, dependency: &[usize]) -> Vec<usize> {
+        let mut relations: Vec<usize> = Vec::new();
+        for &r in dependency {
+            relations = sym_diff(&relations, &self.compositions[r]);
+        }
+        relations
+    }
+}
+
+/// Structured Gaussian elimination, after Pomerance and Smith,
+/// "Reduction of Huge, Sparse Matrices over Finite Fields Via Created
+/// Catastrophes": https://math.dartmouth.edu/~carlp/PDF/paper86.pdf
+///
+/// `csr_matrix[r]` holds the columns set in relation r. Rows are relations and
+/// a dependency is a set of rows summing to zero. The columns are split into
+/// active and inactive ones; all columns start active. The steps are:
+///
+/// 1. A column of weight 0 is dropped (it doesn't constrain anything).
+/// 2. A column of weight 1 can't be cancelled, so its only row can't be in any
+///    dependency: delete that row.
+/// 3. If there are more than `excess` rows beyond the number of nonzero
+///    columns (active and inactive), delete the heaviest rows.
+/// 4. A row with exactly one active column c is added to every other row that
+///    has c set. Column c then has weight 1 and step 2 deletes the row.
+/// 5. When no row qualifies for step 4, declare the heaviest active columns
+///    inactive (the "created catastrophe"), which brings more rows down to one
+///    active column.
+///
+/// When no active column has weight left, every remaining row lives in the
+/// inactive columns only. That is a much smaller matrix, solved densely. Each
+/// remaining row keeps track of which original relations were added into it,
+/// so its dependencies can be mapped back to the relations.
+///
+/// Every step keeps (rows − nonzero columns) the same or, in step 3, lowers it
+/// to `excess`, so the reduced matrix still has at least `excess` dependencies.
+fn structured_gaussian_elimination(csr_matrix: &[BTreeSet<usize>], num_cols: usize, excess: usize) -> ReducedMatrix {
+    let num_rows = csr_matrix.len();
+    let mut rows: Vec<Vec<usize>> = csr_matrix.iter().map(|r| r.iter().copied().collect()).collect();
+    let mut compositions: Vec<Vec<usize>> = (0..num_rows).map(|r| vec![r]).collect();
+    let mut alive = vec![true; num_rows];
+    let mut cols: Vec<HashSet<usize>> = vec![HashSet::new(); num_cols];
+    for (r, row) in rows.iter().enumerate() {
+        for &c in row {
+            cols[c].insert(r);
+        }
+    }
+    let mut active = vec![true; num_cols];
+
+    // Columns that may have dropped to weight 1, rows that may have dropped to
+    // one active column
+    let mut col_work: Vec<usize> = (0..num_cols).collect();
+    let mut row_work: Vec<usize> = (0..num_rows).collect();
+
+    let delete_row = |r: usize, rows: &mut Vec<Vec<usize>>, cols: &mut Vec<HashSet<usize>>, alive: &mut Vec<bool>, col_work: &mut Vec<usize>| {
+        alive[r] = false;
+        for &c in &rows[r] {
+            cols[c].remove(&r);
+            col_work.push(c);
+        }
+        rows[r].clear();
+    };
+
+    loop {
+        loop {
+            // Step 2: delete the row of each column of weight 1
+            if let Some(c) = col_work.pop() {
+                if cols[c].len() == 1 {
+                    let r = *cols[c].iter().next().unwrap();
+                    delete_row(r, &mut rows, &mut cols, &mut alive, &mut col_work);
                 }
+                continue;
             }
 
-            if let Some((factor1, factor2)) = find_factors_from_dependencies_2(&smooth_numbers, &dependecy_set, &n) {
-                println!("Factors {}, {}", factor1, factor2);
+            // Step 4: eliminate the active column of a row with only one
+            if let Some(r) = row_work.pop() {
+                if !alive[r] {
+                    continue;
+                }
+                let mut active_cols = rows[r].iter().filter(|&&c| active[c]);
+                let (Some(&c), None) = (active_cols.next(), active_cols.next()) else { continue };
+
+                let pivot_row = rows[r].clone();
+                let pivot_composition = compositions[r].clone();
+                let others: Vec<usize> = cols[c].iter().copied().filter(|&o| o != r).collect();
+                for o in others {
+                    for &k in &pivot_row {
+                        if !cols[k].remove(&o) {
+                            cols[k].insert(o);
+                        }
+                        col_work.push(k);
+                    }
+                    rows[o] = sym_diff(&rows[o], &pivot_row);
+                    compositions[o] = sym_diff(&compositions[o], &pivot_composition);
+                    row_work.push(o);
+                }
+                // Column c is now set in row r only
+                delete_row(r, &mut rows, &mut cols, &mut alive, &mut col_work);
+                continue;
             }
+
+            break;
+        }
+
+        // Step 3: delete the heaviest rows beyond the excess we want to keep
+        let live_rows: Vec<usize> = (0..num_rows).filter(|&r| alive[r]).collect();
+        let live_cols = cols.iter().filter(|c| !c.is_empty()).count();
+        if live_rows.len() > live_cols + excess {
+            let mut by_weight = live_rows;
+            by_weight.sort_by_key(|&r| std::cmp::Reverse(rows[r].len()));
+            for &r in by_weight.iter().take(by_weight.len() - live_cols - excess) {
+                delete_row(r, &mut rows, &mut cols, &mut alive, &mut col_work);
+            }
+            continue;
+        }
+
+        // Step 5: make the heaviest active columns inactive
+        let mut heavy: Vec<usize> = (0..num_cols).filter(|&c| active[c] && !cols[c].is_empty()).collect();
+        if heavy.is_empty() {
+            break;
+        }
+        heavy.sort_by_key(|&c| std::cmp::Reverse(cols[c].len()));
+        heavy.truncate(heavy.len() / 200 + 1);
+        for c in heavy {
+            active[c] = false;
+            row_work.extend(cols[c].iter().copied());
         }
     }
 
-    None
+    // What's left: live rows, set only in inactive columns. Renumber those.
+    let mut new_index = vec![usize::MAX; num_cols];
+    let mut reduced_cols = 0;
+    for c in 0..num_cols {
+        if !cols[c].is_empty() {
+            debug_assert!(!active[c], "an active column survived the reduction");
+            new_index[c] = reduced_cols;
+            reduced_cols += 1;
+        }
+    }
+    let mut reduced = ReducedMatrix { rows: Vec::new(), compositions: Vec::new(), num_cols: reduced_cols };
+    for r in (0..num_rows).filter(|&r| alive[r]) {
+        reduced.rows.push(rows[r].iter().map(|&c| new_index[c]).collect());
+        reduced.compositions.push(std::mem::take(&mut compositions[r]));
+    }
+    reduced
 }
 
 /// Given a dependency (indices of relations u_i^2 = v_i (mod n) whose exponent
@@ -1576,42 +1460,6 @@ fn find_factors_from_dependencies(
     None
 }
 
-fn find_factors_from_dependencies_2(
-    smooth_numbers: &[(BigInt, BigInt)],
-    solution_vector: &HashSet<usize>,
-    n: &BigInt,
-) -> Option<(BigInt, BigInt)> {
-    let mut x = BigInt::one();
-    let mut y = BigInt::one();
-
-    for &val in solution_vector.iter() {
-        let (ref xi, ref x2) = smooth_numbers[val];
-            x = x * xi;
-            y = y * x2;
-    }
-
-    // GCD computation (could be extracted to a separate function)
-    let gcd = |a: &BigInt, b: &BigInt| -> BigInt {
-        a.gcd(b)
-    };
-
-    let sqrt_y = integer_sqrt(&y);
-    // Try both x+y and x-y for potential factors
-    let candidates = [
-        &x + &sqrt_y,  // larger + smaller
-        if &x > &sqrt_y { &x - &sqrt_y } else { &sqrt_y - &x }
-    ];
-
-    for candidate in &candidates {
-        let potential_factor = gcd(candidate, n);
-        if potential_factor != BigInt::one() && potential_factor != *n {
-            return Some((potential_factor.clone(), n / potential_factor));
-        }
-    }
-
-    None
-}
-
 fn calculate_optimal_parameters(n: &BigInt) -> (usize, i64) {
     let bits = n.bits() as f64;
     
@@ -1632,7 +1480,9 @@ fn calculate_optimal_parameters(n: &BigInt) -> (usize, i64) {
     (factor_base_size, sieve_range)
 }
 
-fn quadratic_sieve(n: BigInt) -> Option<(BigInt, BigInt)> {
+/// Factors n. With `reduce`, the matrix is first shrunk by structured Gaussian
+/// elimination before the dense elimination.
+fn quadratic_sieve(n: BigInt, reduce: bool) -> Option<(BigInt, BigInt)> {
     // let (mut factor_base_size, mut sieve_range) = calculate_optimal_parameters(&n);
     // factor_base_size = 100000;
     // sieve_range = 2500000000;
@@ -1660,25 +1510,51 @@ fn quadratic_sieve(n: BigInt) -> Option<(BigInt, BigInt)> {
     // One column per factor base prime plus one for the sign (-1)
     let num_cols = factor_base.len() + 1;
     let start_gauss = Instant::now();
-    let result = fast_gaussian_elimination_mod2_bitmode(&smooth_numbers, &factor_base, &n, &csr_matrix, num_cols);
-    println!("Gaussian took {:?}", start_gauss.elapsed());
-    if let Some((factor1, factor2)) = result {
-        return Some((factor1, factor2));
-    }
+    let dependencies: Vec<Vec<usize>> = if reduce {
+        let start = Instant::now();
+        let reduced = structured_gaussian_elimination(&csr_matrix, num_cols, 64);
+        println!("Structured elimination: {} x {} matrix reduced to {} x {} in {:?}",
+            csr_matrix.len(), num_cols, reduced.rows.len(), reduced.num_cols, start.elapsed());
+        gf2_dependencies(&reduced.rows, reduced.num_cols)
+            .iter()
+            .map(|dep| reduced.expand(dep))
+            .filter(|dep| !dep.is_empty())
+            .collect()
+    } else {
+        let rows: Vec<Vec<usize>> = csr_matrix.iter().map(|r| r.iter().copied().collect()).collect();
+        gf2_dependencies(&rows, num_cols)
+    };
 
-    None
+    let mut result = None;
+    for (tried, dependency) in dependencies.iter().enumerate() {
+        if let Some(factors) = find_factors_from_dependencies(&smooth_numbers, &factor_base, dependency, &n) {
+            println!("Found a factor after trying {} of {} dependencies", tried + 1, dependencies.len());
+            result = Some(factors);
+            break;
+        }
+    }
+    if result.is_none() {
+        println!("Tried all {} dependencies without a factor", dependencies.len());
+    }
+    println!("Gaussian took {:?}", start_gauss.elapsed());
+
+    result
 }
 
 fn main() {
     use std::str::FromStr;
 
-    // Number to factor: first command-line argument, or the default below
-    let input = std::env::args().nth(1).unwrap_or_else(|| {
+    // Usage: quadraticSieve [--no-reduce] [n]
+    // --no-reduce skips structured Gaussian elimination before the dense one.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let reduce = !args.iter().any(|a| a == "--no-reduce");
+    // Number to factor: first non-flag argument, or the default below
+    let input = args.iter().find(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| {
         "282234318241971160351388728484979216908314956527143743040333855841397559437268273".to_string()
     });
     let n = BigInt::from_str(&input).expect("Invalid input number");
 
-    if let Some((factor1, factor2)) = quadratic_sieve(n) {
+    if let Some((factor1, factor2)) = quadratic_sieve(n, reduce) {
         println!("Factors: {}, {}", factor1, factor2);
     } else {
         println!("Failed to factorize.");
