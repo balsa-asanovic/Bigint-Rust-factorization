@@ -422,7 +422,13 @@ fn siqs_choose_parameters(d: usize) -> (usize, i64) {
 /// p divides a (then p | b^2 - n, so p divides every g(x)). Only those primes
 /// are divided out, so the BigInt work is proportional to the number of prime
 /// factors, not to the size of the factor base.
-fn siqs_trial_division(mut n: BigInt, factor_base: &[i64], roots: &SieveRoots, x: i64) -> Option<(Vec<u8>, BTreeSet<usize>)> {
+///
+/// Also returns the cofactor left after dividing out the factor base: 1 for a
+/// full relation, or a single large prime for a partial one. Cofactors above
+/// `large_prime_bound` are rejected. The bound is below p_max^2, so such a
+/// cofactor is always prime: any prime factor of g(x) up to p_max is in the
+/// factor base (n is a square mod it), so the cofactor has no factor below p_max.
+fn siqs_trial_division(mut n: BigInt, factor_base: &[i64], roots: &SieveRoots, x: i64, large_prime_bound: u64) -> Option<(Vec<u8>, BTreeSet<usize>, u64)> {
 
     let sign_index = factor_base.len();
     let mut factor_exponents: Vec<u8> = vec![0; factor_base.len() + 1];
@@ -463,11 +469,14 @@ fn siqs_trial_division(mut n: BigInt, factor_base: &[i64], roots: &SieveRoots, x
         }
 
         if n.is_one() {
-            return Some((factor_exponents, factor_indices));
+            return Some((factor_exponents, factor_indices, 1));
         }
     }
 
-    None
+    match n.to_u64() {
+        Some(cofactor) if cofactor <= large_prime_bound => Some((factor_exponents, factor_indices, cofactor)),
+        _ => None,
+    }
 }
 
 /// Computing the first polynomial for the
@@ -588,6 +597,10 @@ fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec
 /// Marks a factor base prime that divides a, and is therefore not sieved
 const NO_ROOT: u32 = u32::MAX;
 
+/// Large primes up to this multiple of the largest factor base prime are kept
+/// in partial relations. 1 turns the large prime variation off.
+const LARGE_PRIME_MULTIPLIER: u64 = 64;
+
 /// Sieve roots for the current polynomial, plus the per-a table used to move
 /// them to the next polynomial (Contini's "Bainv" array).
 struct SieveRoots {
@@ -680,9 +693,18 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
         logs[i] = (p as f64).log2().round() as u8;
     }
 
+    // Large prime variation: also keep relations that are smooth apart from one
+    // prime L <= large_prime_bound ("partials"). Two partials with the same L
+    // multiply to a full relation, since L^2 is a square.
+    let p_max = *factor_base.last().unwrap() as u64;
+    let large_prime_bound = (p_max * LARGE_PRIME_MULTIPLIER).min(p_max * p_max - 1);
+
     // A position is a candidate when its log sum reaches this threshold.
-    // It depends only on n and the interval, so compute it once.
-    let limit: u8 = ((range * n.sqrt()).bits() - 1 - 25).min(u8::MAX as u64) as u8;
+    // It depends only on n and the interval, so compute it once. The slack
+    // covers the unsieved small primes and rounding, plus room for a large
+    // prime.
+    let slack = 25 + (LARGE_PRIME_MULTIPLIER as f64).log2().round() as u64;
+    let limit: u8 = ((range * n.sqrt()).bits() - 1 - slack).min(u8::MAX as u64) as u8;
 
     // Reused for every polynomial instead of being reallocated
     let mut sieve_arr: Vec<u8> = vec![0; 2 * range as usize + 1];
@@ -705,6 +727,9 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
     let mut smooth_numbers = Vec::new();
     let mut csr_matrix: Vec<BTreeSet<usize>> = Vec::new();
     let mut seen_v: HashSet<BigInt> = HashSet::new();
+    // First partial relation seen for each large prime
+    let mut partials: std::collections::HashMap<u64, (BigInt, BigInt, Vec<u8>)> = std::collections::HashMap::new();
+    let (mut full_count, mut combined_count) = (0, 0);
 
     while relations_count < expected_relations {
         if poly_num == 0 {
@@ -747,9 +772,8 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
                 // println!("val = {}", val);
                 // println!("threshold = {:?}", limit);
 
-                if let Some((factor_exponents, factor_indices)) = siqs_trial_division(gx.clone(), factor_base, &roots, x) {
+                if let Some((factor_exponents, factor_indices, cofactor)) = siqs_trial_division(gx.clone(), factor_base, &roots, x, large_prime_bound) {
                     let u = eval_poly(&h.coefficients, x);
-                    // println!("gx = {}", gx);
                     let v = gx;
                     // v may be negative, so compare canonical residues
                     assert!((&u * &u).mod_floor(n) == v.mod_floor(n));
@@ -760,9 +784,35 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
                         continue;
                     }
 
-                    println!("Smooth relations {}", smooth_numbers.len());
-                    // println!("CSR row {:?}", factor_indices);
-                    // println!("Matrix row {:?}", factor_exponents);
+                    let (u, v, factor_exponents, factor_indices) = if cofactor == 1 {
+                        full_count += 1;
+                        (u, v, factor_exponents, factor_indices)
+                    } else {
+                        match partials.entry(cofactor) {
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                e.insert((u, v, factor_exponents));
+                                continue;
+                            }
+                            std::collections::hash_map::Entry::Occupied(e) => {
+                                // u1^2 = s1 L and u2^2 = s2 L (mod n), so
+                                // (u1 u2 / L)^2 = s1 s2 (mod n), which is smooth
+                                let (u1, v1, e1) = e.get();
+                                let l = BigInt::from(cofactor);
+                                let u = (u1 * &u * inv_mod(&l, n)).mod_floor(n);
+                                let v = (v1 / &l) * (&v / &l);
+                                assert!((&u * &u).mod_floor(n) == v.mod_floor(n));
+                                let exponents: Vec<u8> = e1.iter().zip(&factor_exponents).map(|(a, b)| a + b).collect();
+                                let indices: BTreeSet<usize> = (0..exponents.len()).filter(|&i| exponents[i] % 2 == 1).collect();
+                                combined_count += 1;
+                                (u, v, exponents, indices)
+                            }
+                        }
+                    };
+
+                    if smooth_numbers.len() % 100 == 0 {
+                        println!("Smooth relations {} ({} full, {} from {} large primes)",
+                            smooth_numbers.len(), full_count, combined_count, partials.len());
+                    }
 
                     smooth_numbers.push((u, v, factor_exponents));
                     csr_matrix.push(factor_indices);
@@ -907,7 +957,7 @@ fn siqs_sieve_parallel(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(
                         let gx = eval_poly(&g_arc.coefficients, x);
                         
                         // Using the trial division function with the shared factor_base_arc
-                        if let Some((factor_exponents, factor_indices)) = siqs_trial_division(gx.clone(), &factor_base_arc, &roots, x) {
+                        if let Some((factor_exponents, factor_indices, _)) = siqs_trial_division(gx.clone(), &factor_base_arc, &roots, x, 1) {
                             let u = eval_poly(&h_arc.coefficients, x);
                             let v = gx;
                             
