@@ -1,5 +1,5 @@
 use num_bigint::{BigInt, ToBigInt};
-use num_traits::{One, Zero, ToPrimitive};
+use num_traits::{One, Zero, ToPrimitive, Signed};
 use num_prime::nt_funcs::is_prime;
 use num_integer::Integer;
 use std::collections::{BTreeSet, HashSet};
@@ -415,11 +415,22 @@ fn siqs_choose_parameters(d: usize) -> (usize, i64) {
 }
 
 /// Check if number can be factored with primes from factor base
-/// If so, return the indices of the factors
+/// If so, return the exponent vector and the indices of odd exponents.
+///
+/// The sign is treated as an extra "prime" -1 stored at index
+/// `factor_base.len()` (one past the last prime), so negative values of
+/// g(x) are valid relations instead of being discarded.
 fn siqs_trial_division(mut n: BigInt, factor_base: &Vec<i64>) -> Option<(Vec<u8>, BTreeSet<usize>)> {
 
-    let mut factor_exponents: Vec<u8> = vec![0; factor_base.len()];
+    let sign_index = factor_base.len();
+    let mut factor_exponents: Vec<u8> = vec![0; factor_base.len() + 1];
     let mut factor_indices: BTreeSet<usize> = BTreeSet::new();
+
+    if n.is_negative() {
+        n = -n;
+        factor_exponents[sign_index] = 1;
+        factor_indices.insert(sign_index);
+    }
 
     for (i, &p) in factor_base.iter().enumerate() {
         if &n % p == BigInt::zero() {
@@ -445,30 +456,7 @@ fn siqs_trial_division(mut n: BigInt, factor_base: &Vec<i64>) -> Option<(Vec<u8>
 
 /// Modified trial division that can be called in parallel
 fn siqs_trial_division_parallel(n: BigInt, factor_base: &Arc<Vec<i64>>) -> Option<(Vec<u8>, BTreeSet<usize>)> {
-    // We need a mutable copy of n for the division operations
-    let mut remaining = n;
-    let mut factor_exponents: Vec<u8> = vec![0; factor_base.len()];
-    let mut factor_indices: BTreeSet<usize> = BTreeSet::new();
-    
-    for (i, &p) in factor_base.iter().enumerate() {
-        if &remaining % p == BigInt::zero() {
-            let mut exp = 0u8;
-            while &remaining % p == BigInt::zero() {
-                remaining = remaining / p;
-                exp += 1;
-            }
-            factor_exponents[i] = exp;
-            if exp % 2 != 0 {
-                factor_indices.insert(i);
-            }
-        }
-        
-        if remaining == BigInt::one() {
-            return Some((factor_exponents, factor_indices));
-        }
-    }
-    
-    None
+    siqs_trial_division(n, factor_base)
 }
 
 /// Computing the first polynomial for the
@@ -740,7 +728,8 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
                     let u = eval_poly(&h.coefficients, x);
                     // println!("gx = {}", gx);
                     let v = gx;
-                    assert!((&u * &u) % n == &v % n);
+                    // v may be negative, so compare canonical residues
+                    assert!((&u * &u).mod_floor(n) == v.mod_floor(n));
 
                     println!("Smooth relations {}", smooth_numbers.len());
                     // println!("CSR row {:?}", factor_indices);
@@ -1531,8 +1520,10 @@ fn find_factors_from_dependencies(
     
     // println!("Trying to find factors using dependecy");
     // println!("Multiplying smooth numbers based on the dependecy vector");
-    let start = Instant::now();
-    let mut product = vec![0u16; factor_base.len()];
+    // Exponent vectors may carry one extra entry past the factor base (the sign).
+    // A dependency makes every entry even, including the sign, so the product of
+    // the v's is a positive square and only the prime entries are used below.
+    let mut product = vec![0u16; factor_base.len() + 1];
 
     for i in 0..solution_vector.len() {
         if solution_vector[i] == 1 {
@@ -1544,11 +1535,10 @@ fn find_factors_from_dependencies(
             x = x * xi;
         }
     }
-    let duration = start.elapsed();
 
     // we are halving all the exponents to take square root of y
     let mut sqrt_y: BigInt = BigInt::one();
-    for i in 0..product.len() {
+    for i in 0..factor_base.len() {
         product[i] /= 2;
         
         if product[i] > 0 {
@@ -1658,7 +1648,8 @@ fn quadratic_sieve(n: BigInt) -> Option<(BigInt, BigInt)> {
     }
     println!("Generated {:?} smooth numbers", smooth_numbers.len());
 
-    let mut exponent_matrix: Vec<BitVec<u64>> = vec![BitVec::repeat(false, factor_base.len()); smooth_numbers.len()];
+    // One column per factor base prime plus one for the sign (-1)
+    let mut exponent_matrix: Vec<BitVec<u64>> = vec![BitVec::repeat(false, factor_base.len() + 1); smooth_numbers.len()];
     let start_gauss = Instant::now();
     if let Some((factor1, factor2)) = fast_gaussian_elimination_mod2_bitmode(&mut exponent_matrix, &smooth_numbers, &factor_base, &n, &csr_matrix) {
         println!("Gaussian took {:?}", start_gauss.elapsed());
