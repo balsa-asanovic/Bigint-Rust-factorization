@@ -428,17 +428,24 @@ fn siqs_choose_parameters(d: usize) -> (usize, i64) {
 /// `large_prime_bound` are rejected. The bound is below p_max^2, so such a
 /// cofactor is always prime: any prime factor of g(x) up to p_max is in the
 /// factor base (n is a square mod it), so the cofactor has no factor below p_max.
-fn siqs_trial_division(mut n: BigInt, factor_base: &[i64], roots: &SieveRoots, x: i64, large_prime_bound: u64) -> Option<(Vec<u8>, BTreeSet<usize>, u64)> {
+fn siqs_trial_division(mut n: BigInt, factor_base: &[i64], roots: &SieveRoots, x: i64, large_prime_bound: u64) -> Option<(Exponents, BTreeSet<usize>, u64)> {
 
     let sign_index = factor_base.len();
-    let mut factor_exponents: Vec<u8> = vec![0; factor_base.len() + 1];
+    let mut factor_exponents: Exponents = Vec::new();
     let mut factor_indices: BTreeSet<usize> = BTreeSet::new();
 
-    if n.is_negative() {
+    // The sign has the largest index, so it goes last to keep the list sorted
+    let negative = n.is_negative();
+    if negative {
         n = -n;
-        factor_exponents[sign_index] = 1;
         factor_indices.insert(sign_index);
     }
+    let finish = |mut exponents: Exponents| {
+        if negative {
+            exponents.push((sign_index as u32, 1));
+        }
+        exponents
+    };
 
     for (i, &p) in factor_base.iter().enumerate() {
         let r1 = roots.root1[i];
@@ -463,18 +470,18 @@ fn siqs_trial_division(mut n: BigInt, factor_base: &[i64], roots: &SieveRoots, x
             exp += 1;
         }
         debug_assert!(exp > 0, "root test said {} divides g({})", p, x);
-        factor_exponents[i] = exp;
+        factor_exponents.push((i as u32, exp));
         if exp % 2 != 0 {
             factor_indices.insert(i);
         }
 
         if n.is_one() {
-            return Some((factor_exponents, factor_indices, 1));
+            return Some((finish(factor_exponents), factor_indices, 1));
         }
     }
 
     match n.to_u64() {
-        Some(cofactor) if cofactor <= large_prime_bound => Some((factor_exponents, factor_indices, cofactor)),
+        Some(cofactor) if cofactor <= large_prime_bound => Some((finish(factor_exponents), factor_indices, cofactor)),
         _ => None,
     }
 }
@@ -594,12 +601,54 @@ fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec
     (g, h, b_arr, roots)
 }
 
+/// Exponents of a relation's factorisation, as (factor base index, exponent)
+/// pairs sorted by index, nonzero exponents only. The sign is index
+/// factor_base.len(). A relation has only ~20 of them, so this is far smaller
+/// than one byte per factor base prime (30 KB per relation at 75 digits).
+type Exponents = Vec<(u32, u8)>;
+
+/// Sum of two sorted sparse exponent lists (the product of the two values)
+fn add_exponents(a: &Exponents, b: &Exponents) -> Exponents {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        if j == b.len() || (i < a.len() && a[i].0 < b[j].0) {
+            out.push(a[i]);
+            i += 1;
+        } else if i == a.len() || b[j].0 < a[i].0 {
+            out.push(b[j]);
+            j += 1;
+        } else {
+            out.push((a[i].0, a[i].1 + b[j].1));
+            i += 1;
+            j += 1;
+        }
+    }
+    out
+}
+
 /// Marks a factor base prime that divides a, and is therefore not sieved
 const NO_ROOT: u32 = u32::MAX;
 
-/// Large primes up to this multiple of the largest factor base prime are kept
-/// in partial relations. 1 turns the large prime variation off.
-const LARGE_PRIME_MULTIPLIER: u64 = 64;
+/// Where the sieving time goes, summed over all polynomials
+#[derive(Default)]
+struct SieveProfile {
+    polys: u64,
+    candidates: u64,
+    poly_time: std::time::Duration,
+    sieve_time: std::time::Duration,
+    scan_time: std::time::Duration,
+    check_time: std::time::Duration,
+}
+
+/// Adds the time until it is dropped to a duration (also on `continue`)
+struct AddElapsed<'a>(&'a mut std::time::Duration, Instant);
+
+impl Drop for AddElapsed<'_> {
+    fn drop(&mut self) {
+        *self.0 += self.1.elapsed();
+    }
+}
 
 /// Sieve roots for the current polynomial, plus the per-a table used to move
 /// them to the next polynomial (Contini's "Bainv" array).
@@ -672,7 +721,10 @@ fn siqs_next_poly(
 }
 
 /// Main sieving function for SIQS
-fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, BigInt, Vec<u8>)>, Vec<BTreeSet<usize>>) {
+/// `lp_multiplier`: large primes up to this multiple of the largest factor
+/// base prime are kept in partial relations; 1 turns that off.
+fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64, lp_multiplier: u64) -> (Vec<(BigInt, BigInt, Exponents)>, Vec<BTreeSet<usize>>) {
+    let setup_start = Instant::now();
 
     let mut expected_relations = factor_base.len() + 100;
     while expected_relations % 256 != 0 {
@@ -697,13 +749,13 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
     // prime L <= large_prime_bound ("partials"). Two partials with the same L
     // multiply to a full relation, since L^2 is a square.
     let p_max = *factor_base.last().unwrap() as u64;
-    let large_prime_bound = (p_max * LARGE_PRIME_MULTIPLIER).min(p_max * p_max - 1);
+    let large_prime_bound = (p_max * lp_multiplier).min(p_max * p_max - 1);
 
     // A position is a candidate when its log sum reaches this threshold.
     // It depends only on n and the interval, so compute it once. The slack
     // covers the unsieved small primes and rounding, plus room for a large
     // prime.
-    let slack = 25 + (LARGE_PRIME_MULTIPLIER as f64).log2().round() as u64;
+    let slack = 25 + (lp_multiplier as f64).log2().round() as u64;
     let limit: u8 = ((range * n.sqrt()).bits() - 1 - slack).min(u8::MAX as u64) as u8;
 
     // Reused for every polynomial instead of being reallocated
@@ -728,10 +780,14 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
     let mut csr_matrix: Vec<BTreeSet<usize>> = Vec::new();
     let mut seen_v: HashSet<BigInt> = HashSet::new();
     // First partial relation seen for each large prime
-    let mut partials: std::collections::HashMap<u64, (BigInt, BigInt, Vec<u8>)> = std::collections::HashMap::new();
+    let mut partials: std::collections::HashMap<u64, (BigInt, BigInt, Exponents)> = std::collections::HashMap::new();
     let (mut full_count, mut combined_count) = (0, 0);
+    let mut profile = SieveProfile::default();
+    println!("Sieve profile: setup {:?}", setup_start.elapsed());
+    let loop_start = Instant::now();
 
-    while relations_count < expected_relations {
+    'polys: while relations_count < expected_relations {
+        let t = Instant::now();
         if poly_num == 0 {
             (g, h, b_arr, roots) = siqs_first_poly(n, range, factor_base, &mod_squares);
         } else {
@@ -746,7 +802,10 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
         if poly_num >= 2i32.pow(b_arr.len() as u32 - 1) {
             poly_num = 0;
         }
+        profile.polys += 1;
+        profile.poly_time += t.elapsed();
 
+        let t = Instant::now();
         sieve_arr.fill(0);
         for (i, &p) in factor_base.iter().enumerate() {
             if roots.root1[i] == NO_ROOT || p <= 20 {
@@ -763,74 +822,94 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
             }
         }
 
-        for (i, &val) in sieve_arr.iter().enumerate() {
-            if val >= limit {
-                let x = i as i64 - range;
-                let gx = eval_poly(&g.coefficients, x);
+        profile.sieve_time += t.elapsed();
 
-                // println!("passed the threshold");
-                // println!("val = {}", val);
-                // println!("threshold = {:?}", limit);
+        let t_scan = Instant::now();
+        // Candidates are rare, so test 64 cells at a time with a maximum (which
+        // the compiler vectorises) and only look inside blocks that have one
+        for (block, cells) in sieve_arr.chunks(64).enumerate() {
+            if cells.iter().fold(0u8, |m, &v| m.max(v)) < limit {
+                continue;
+            }
+            for (k, &val) in cells.iter().enumerate() {
+                if val >= limit {
+                    let i = block * 64 + k;
+                    profile.candidates += 1;
+                    let _timer = AddElapsed(&mut profile.check_time, Instant::now());
+                    let x = i as i64 - range;
+                    let gx = eval_poly(&g.coefficients, x);
 
-                if let Some((factor_exponents, factor_indices, cofactor)) = siqs_trial_division(gx.clone(), factor_base, &roots, x, large_prime_bound) {
-                    let u = eval_poly(&h.coefficients, x);
-                    let v = gx;
-                    // v may be negative, so compare canonical residues
-                    assert!((&u * &u).mod_floor(n) == v.mod_floor(n));
+                    // println!("passed the threshold");
+                    // println!("val = {}", val);
+                    // println!("threshold = {:?}", limit);
 
-                    // The same relation can come up again if an a is reused;
-                    // a duplicate only produces a trivial dependency
-                    if !seen_v.insert(v.clone()) {
-                        continue;
-                    }
+                    if let Some((factor_exponents, factor_indices, cofactor)) = siqs_trial_division(gx.clone(), factor_base, &roots, x, large_prime_bound) {
+                        let u = eval_poly(&h.coefficients, x);
+                        let v = gx;
+                        // v may be negative, so compare canonical residues
+                        assert!((&u * &u).mod_floor(n) == v.mod_floor(n));
 
-                    let (u, v, factor_exponents, factor_indices) = if cofactor == 1 {
-                        full_count += 1;
-                        (u, v, factor_exponents, factor_indices)
-                    } else {
-                        match partials.entry(cofactor) {
-                            std::collections::hash_map::Entry::Vacant(e) => {
-                                e.insert((u, v, factor_exponents));
-                                continue;
-                            }
-                            std::collections::hash_map::Entry::Occupied(e) => {
-                                // u1^2 = s1 L and u2^2 = s2 L (mod n), so
-                                // (u1 u2 / L)^2 = s1 s2 (mod n), which is smooth
-                                let (u1, v1, e1) = e.get();
-                                let l = BigInt::from(cofactor);
-                                let u = (u1 * &u * inv_mod(&l, n)).mod_floor(n);
-                                let v = (v1 / &l) * (&v / &l);
-                                assert!((&u * &u).mod_floor(n) == v.mod_floor(n));
-                                let exponents: Vec<u8> = e1.iter().zip(&factor_exponents).map(|(a, b)| a + b).collect();
-                                let indices: BTreeSet<usize> = (0..exponents.len()).filter(|&i| exponents[i] % 2 == 1).collect();
-                                combined_count += 1;
-                                (u, v, exponents, indices)
-                            }
+                        // The same relation can come up again if an a is reused;
+                        // a duplicate only produces a trivial dependency
+                        if !seen_v.insert(v.clone()) {
+                            continue;
                         }
-                    };
 
-                    if smooth_numbers.len() % 100 == 0 {
-                        println!("Smooth relations {} ({} full, {} from {} large primes)",
-                            smooth_numbers.len(), full_count, combined_count, partials.len());
+                        let (u, v, factor_exponents, factor_indices) = if cofactor == 1 {
+                            full_count += 1;
+                            (u, v, factor_exponents, factor_indices)
+                        } else {
+                            match partials.entry(cofactor) {
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    e.insert((u, v, factor_exponents));
+                                    continue;
+                                }
+                                std::collections::hash_map::Entry::Occupied(e) => {
+                                    // u1^2 = s1 L and u2^2 = s2 L (mod n), so
+                                    // (u1 u2 / L)^2 = s1 s2 (mod n), which is smooth
+                                    let (u1, v1, e1) = e.get();
+                                    let l = BigInt::from(cofactor);
+                                    let u = (u1 * &u * inv_mod(&l, n)).mod_floor(n);
+                                    let v = (v1 / &l) * (&v / &l);
+                                    assert!((&u * &u).mod_floor(n) == v.mod_floor(n));
+                                    let exponents = add_exponents(e1, &factor_exponents);
+                                    let indices: BTreeSet<usize> = exponents.iter().filter(|&&(_, e)| e % 2 == 1).map(|&(i, _)| i as usize).collect();
+                                    combined_count += 1;
+                                    (u, v, exponents, indices)
+                                }
+                            }
+                        };
+
+                        if smooth_numbers.len() % 100 == 0 {
+                            println!("Smooth relations {} ({} full, {} from {} large primes)",
+                                smooth_numbers.len(), full_count, combined_count, partials.len());
+                        }
+
+                        smooth_numbers.push((u, v, factor_exponents));
+                        csr_matrix.push(factor_indices);
+                        relations_count += 1;
+                        if smooth_numbers.len() >= expected_relations {
+                            break 'polys;
+                        }
                     }
 
-                    smooth_numbers.push((u, v, factor_exponents));
-                    csr_matrix.push(factor_indices);
-                    relations_count += 1;
-                    if smooth_numbers.len() >= expected_relations {
-                        return (smooth_numbers, csr_matrix);
-                    }
                 }
-
             }
         }
+        profile.scan_time += t_scan.elapsed();
     }
+
+    println!("Sieve profile: polynomial loop {:?}", loop_start.elapsed());
+    println!("Sieve profile: {} polynomials, {} candidates, {} full + {} combined relations, {} partials",
+        profile.polys, profile.candidates, full_count, combined_count, partials.len());
+    println!("Sieve profile: polynomials {:?}, sieving {:?}, scanning {:?} of which checking candidates {:?}",
+        profile.poly_time, profile.sieve_time, profile.scan_time, profile.check_time);
 
     (smooth_numbers, csr_matrix)
 }
 
 /// Main sieving function for SIQS with parallelization
-fn siqs_sieve_parallel(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, BigInt, Vec<u8>)>, Vec<BTreeSet<usize>>) {
+fn siqs_sieve_parallel(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, BigInt, Exponents)>, Vec<BTreeSet<usize>>) {
     use rayon::prelude::*;
     use std::sync::{Arc, Mutex};
     
@@ -1558,7 +1637,7 @@ fn structured_gaussian_elimination(csr_matrix: &[BTreeSet<usize>], num_cols: usi
 /// vectors sum to all-even), compute x = prod u_i and y = sqrt(prod v_i), both
 /// mod n, and try gcd(x +- y, n).
 fn find_factors_from_dependencies(
-    smooth_numbers: &[(BigInt, BigInt, Vec<u8>)],
+    smooth_numbers: &[(BigInt, BigInt, Exponents)],
     factor_base: &Vec<i64>,
     dependency: &[usize],
     n: &BigInt,
@@ -1571,8 +1650,8 @@ fn find_factors_from_dependencies(
     let mut x = BigInt::one();
     for &i in dependency {
         let (ref xi, _, ref exponent_vector) = smooth_numbers[i];
-        for (j, exponent) in exponent_vector.iter().enumerate() {
-            product[j] += *exponent as u32;
+        for &(j, exponent) in exponent_vector.iter() {
+            product[j as usize] += exponent as u32;
         }
         x = (x * xi).mod_floor(n);
     }
@@ -1629,15 +1708,25 @@ fn calculate_optimal_parameters(n: &BigInt) -> (usize, i64) {
     (factor_base_size, sieve_range)
 }
 
-/// Factors n. With `reduce`, the matrix is first shrunk by structured Gaussian
-/// elimination before the dense elimination.
-fn quadratic_sieve(n: BigInt, reduce: bool) -> Option<(BigInt, BigInt)> {
-    // let (mut factor_base_size, mut sieve_range) = calculate_optimal_parameters(&n);
-    // factor_base_size = 100000;
-    // sieve_range = 2500000000;
+/// Command-line options. The parameter overrides are for tuning experiments.
+#[derive(Default)]
+struct Options {
+    /// Shrink the matrix by structured Gaussian elimination first
+    reduce: bool,
+    factor_base_size: Option<usize>,
+    sieve_range: Option<i64>,
+    lp_multiplier: Option<u64>,
+}
+
+/// Factors n.
+fn quadratic_sieve(n: BigInt, options: &Options) -> Option<(BigInt, BigInt)> {
+    let reduce = options.reduce;
     let num_digits = n.to_str_radix(10).len();
-    let (mut factor_base_size, mut sieve_range) = siqs_choose_parameters(num_digits);
-    println!("Factor base size {}; Sieve range {}", factor_base_size, sieve_range);
+    let (factor_base_size, sieve_range) = siqs_choose_parameters(num_digits);
+    let factor_base_size = options.factor_base_size.unwrap_or(factor_base_size);
+    let sieve_range = options.sieve_range.unwrap_or(sieve_range);
+    let lp_multiplier = options.lp_multiplier.unwrap_or(64);
+    println!("Factor base size {}; Sieve range {}; Large prime multiplier {}", factor_base_size, sieve_range, lp_multiplier);
 
     let mut factor_base = generate_factor_base(&n, factor_base_size);
 
@@ -1645,7 +1734,7 @@ fn quadratic_sieve(n: BigInt, reduce: bool) -> Option<(BigInt, BigInt)> {
 
     let start_sieve = Instant::now();
     // let (smooth_numbers, mut exponent_matrix, mut csr_matrix) = sieve_segment(&n, &factor_base, sieve_range);
-    let (smooth_numbers, csr_matrix) = siqs_sieve(&n, &factor_base, sieve_range);
+    let (smooth_numbers, csr_matrix) = siqs_sieve(&n, &factor_base, sieve_range, lp_multiplier);
     println!("Sieving took {:?}", start_sieve.elapsed());
 
     if smooth_numbers.len() < factor_base.len() - 2 {
@@ -1709,17 +1798,29 @@ fn quadratic_sieve(n: BigInt, reduce: bool) -> Option<(BigInt, BigInt)> {
 fn main() {
     use std::str::FromStr;
 
-    // Usage: quadraticSieve [--no-reduce] [n]
-    // --no-reduce skips structured Gaussian elimination before the dense one.
+    // Usage: quadraticSieve [--no-reduce] [--fb=N] [--m=N] [--lp=N] [n]
+    //   --no-reduce  skip structured Gaussian elimination before the dense one
+    //   --fb, --m    factor base size and sieve half-width M (default: by size of n)
+    //   --lp         large prime multiplier (1 turns large primes off)
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let reduce = !args.iter().any(|a| a == "--no-reduce");
+    let mut options = Options { reduce: true, ..Default::default() };
+    for arg in args.iter().filter(|a| a.starts_with("--")) {
+        let (flag, value) = arg.split_once('=').unwrap_or((arg.as_str(), ""));
+        match flag {
+            "--no-reduce" => options.reduce = false,
+            "--fb" => options.factor_base_size = Some(value.parse().expect("--fb=N")),
+            "--m" => options.sieve_range = Some(value.parse().expect("--m=N")),
+            "--lp" => options.lp_multiplier = Some(value.parse().expect("--lp=N")),
+            _ => panic!("unknown option {}", arg),
+        }
+    }
     // Number to factor: first non-flag argument, or the default below
     let input = args.iter().find(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| {
         "282234318241971160351388728484979216908314956527143743040333855841397559437268273".to_string()
     });
     let n = BigInt::from_str(&input).expect("Invalid input number");
 
-    if let Some((factor1, factor2)) = quadratic_sieve(n, reduce) {
+    if let Some((factor1, factor2)) = quadratic_sieve(n, &options) {
         println!("Factors: {}, {}", factor1, factor2);
     } else {
         println!("Failed to factorize.");

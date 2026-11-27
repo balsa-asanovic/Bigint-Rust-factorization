@@ -6,6 +6,7 @@ and appends one row per run to results.csv.
 Usage (from the quadraticSieve directory, after `cargo build --release`):
     python bench/run_bench.py --label baseline
     python bench/run_bench.py --label u8-sieve --min-digits 40 --max-digits 70 --runs 3
+    python bench/run_bench.py --label fb20k --args "--fb=20000" --out sweep.csv
 
 The parser relies on these lines in the program's output; keep them stable:
     "Sieving took <Duration>"
@@ -47,10 +48,10 @@ def load_numbers():
     return rows
 
 
-def run_one(n, timeout):
+def run_one(n, timeout, extra_args):
     start = time.perf_counter()
     try:
-        proc = subprocess.run([EXE, str(n)], capture_output=True, text=True,
+        proc = subprocess.run([EXE, *extra_args, str(n)], capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         return {"status": "timeout", "total_s": time.perf_counter() - start}
@@ -88,6 +89,8 @@ def main():
     ap.add_argument("--runs", type=int, default=1)
     ap.add_argument("--timeout", type=float, default=3600, help="seconds per run")
     ap.add_argument("--exe", help="binary to run (default: target/release)")
+    ap.add_argument("--args", default="", help="extra flags for the program, e.g. \"--fb=20000 --lp=32\"")
+    ap.add_argument("--out", default="results.csv", help="CSV file in bench/ to append to")
     args = ap.parse_args()
 
     global EXE
@@ -97,7 +100,7 @@ def main():
     if not os.path.exists(EXE):
         sys.exit(f"Binary not found: {EXE}\nRun `cargo build --release` first.")
 
-    out_path = os.path.join(HERE, "results.csv")
+    out_path = os.path.join(HERE, args.out)
     new_file = not os.path.exists(out_path)
     with open(out_path, "a", newline="") as f:
         w = csv.writer(f)
@@ -108,7 +111,7 @@ def main():
             if not (args.min_digits <= d <= args.max_digits):
                 continue
             for run in range(1, args.runs + 1):
-                r = run_one(n, args.timeout)
+                r = run_one(n, args.timeout, args.args.split())
                 print(f"{args.label:>12} | {d} digits | run {run} | {r['status']:>8} | "
                       f"total {fmt(r['total_s'])}s | sieve {fmt(r.get('sieve_s'))}s | "
                       f"linalg {fmt(r.get('linalg_s'))}s | relations {r.get('relations')}"
