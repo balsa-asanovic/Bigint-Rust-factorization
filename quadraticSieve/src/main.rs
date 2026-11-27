@@ -1400,7 +1400,6 @@ fn matrix_reduction(csr_matrix: &Vec<BTreeSet<usize>>, rows: &usize, cols: &usiz
 	
 		println!("Step 4 - Eliminating rows with weight 1");
 		deleted = true;
-        print_csr_with_weights(&csr_matrix_copy, &csc_matrix_copy);
 		while deleted {
 			deleted = false;
 			i = 0;
@@ -1672,8 +1671,11 @@ fn quadratic_sieve(n: BigInt) -> Option<(BigInt, BigInt)> {
 fn main() {
     use std::str::FromStr;
 
-    // Enter number here
-    let n = BigInt::from_str("282234318241971160351388728484979216908314956527143743040333855841397559437268273").expect("Invalid input number");
+    // Number to factor: first command-line argument, or the default below
+    let input = std::env::args().nth(1).unwrap_or_else(|| {
+        "282234318241971160351388728484979216908314956527143743040333855841397559437268273".to_string()
+    });
+    let n = BigInt::from_str(&input).expect("Invalid input number");
 
     if let Some((factor1, factor2)) = quadratic_sieve(n) {
         println!("Factors: {}, {}", factor1, factor2);
