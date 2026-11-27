@@ -475,58 +475,63 @@ fn siqs_trial_division(mut n: BigInt, factor_base: &[i64], roots: &SieveRoots, x
 /// Self-Initialising Quadratic Sieve
 fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec<Vec<i64>>) -> (Poly, Poly, Vec<BigInt>, SieveRoots) {
 
-    let mut p_min_i = -1;
-    let mut p_max_i = -1;
+    // Index range [p_min_i, p_max_i] of factor base primes that a is built
+    // from: ideally primes in [400, 4000]. Index 0 (p = 2) is never used.
+    // Small factor bases may have no prime above 4000, so fall back to the
+    // end of the factor base and make sure the range has at least ~20 primes
+    // to choose from.
+    let last = factor_base.len() - 1;
+    let p_max_i = factor_base.iter().rposition(|&p| p <= 4000).unwrap_or(last).max(1);
+    let p_min_i = factor_base.iter().position(|&p| p >= 400).unwrap_or(1)
+        .min(p_max_i.saturating_sub(20))
+        .max(1);
 
-    for (i, &p) in factor_base.iter().enumerate() {
-        if p_min_i == -1 && p >= 400 {
-            p_min_i = i as i64;
-        }
-        if p_max_i == -1 && p > 4000 {
-            p_max_i = (i - 1) as i64;
-            break;
-        }
-    }
+    // a should be close to sqrt(2n) / M, so that |g(x)/a| is as small as possible
+    let target = (BigInt::from(2) * n).sqrt() / m;
+    let ln_target = approximate_log(&target);
+    let p_max = factor_base[p_max_i] as f64;
 
-    let big_2 = BigInt::from(2);
-    // target values for coefficient a
-    let target = (big_2 * n).sqrt() / m;
-    let target1 = &target / ((factor_base[p_min_i as usize] + factor_base[p_max_i as usize]) / 2).sqrt();
-
-    // looking for product of some primes from factor base
-    // so that a is close to target
-    let mut best_q: Vec<i64> = Vec::new();
-    let mut best_a = BigInt::zero();
-    let mut best_ratio = BigInt::from(-1);
-
+    // Try a few random products and keep the one closest to target
+    let mut best: Option<(f64, BigInt, Vec<usize>)> = None;
     let mut rng = rand::thread_rng();
     for _ in 0..30 {
         let mut a = BigInt::one();
-        let mut q: Vec<i64> = Vec::new();
+        let mut q: Vec<usize> = Vec::new();
 
-        while a < target1 {
-            let mut p_i = 0;
-            while p_i == 0 || q.contains(&p_i) {
-                p_i = rng.gen_range(p_min_i..=p_max_i);
+        // Random primes from the range while there is room for at least one
+        // more of them below target
+        while approximate_log(&a) + p_max.ln() < ln_target && q.len() < p_max_i - p_min_i {
+            let p_i = rng.gen_range(p_min_i..=p_max_i);
+            if !q.contains(&p_i) {
+                a *= factor_base[p_i];
+                q.push(p_i);
             }
-            let p = factor_base[p_i as usize];
-            a *= p;
-            q.push(p_i);
         }
 
-        let ratio: BigInt = (&a * 100) / &target;
+        // Finish with the unused prime closest to target / a, which brings a
+        // within a prime gap of target instead of up to a factor of p_max away
+        let ideal = (ln_target - approximate_log(&a)).exp();
+        if ideal >= 3.0 {
+            let pick = (1..=last)
+                .filter(|i| !q.contains(i))
+                .min_by(|&i, &j| {
+                    let di = (factor_base[i] as f64 / ideal).ln().abs();
+                    let dj = (factor_base[j] as f64 / ideal).ln().abs();
+                    di.partial_cmp(&dj).unwrap()
+                });
+            if let Some(p_i) = pick {
+                a *= factor_base[p_i];
+                q.push(p_i);
+            }
+        }
 
-        if best_ratio == BigInt::from(-1) || (ratio >= BigInt::from(90) && ratio < best_ratio) || best_ratio < BigInt::from(90) && ratio > best_ratio {
-            best_q = q.clone();
-            best_a = a.clone();
-            best_ratio = ratio.clone();
+        let distance = (approximate_log(&a) - ln_target).abs();
+        if best.as_ref().map_or(true, |(d, _, _)| distance < *d) {
+            best = Some((distance, a, q));
         }
     }
 
-    let a = best_a.clone();
-    let q = best_q.clone();
-    // let a = BigInt::from_str("17370317933249803").expect("Invalid input number");
-    // let q = vec![72, 226, 143, 246, 93];
+    let (_, a, q) = best.unwrap();
 
     let mut b_arr: Vec<BigInt> = Vec::new();
     for i in 0..q.len() {
