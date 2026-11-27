@@ -704,6 +704,7 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
 
     let mut smooth_numbers = Vec::new();
     let mut csr_matrix: Vec<BTreeSet<usize>> = Vec::new();
+    let mut seen_v: HashSet<BigInt> = HashSet::new();
 
     while relations_count < expected_relations {
         if poly_num == 0 {
@@ -713,7 +714,11 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
         }
         poly_num += 1;
 
-        if poly_num > 2i32.pow(b_arr.len() as u32 - 1) {
+        // An a with s primes gives 2^(s-1) distinct polynomials: the first one
+        // plus siqs_next_poly for i = 1 .. 2^(s-1) - 1. Going one further
+        // flips the sign of B_s, which mirrors an earlier polynomial (b -> -b)
+        // and only repeats its relations.
+        if poly_num >= 2i32.pow(b_arr.len() as u32 - 1) {
             poly_num = 0;
         }
 
@@ -748,6 +753,12 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, B
                     let v = gx;
                     // v may be negative, so compare canonical residues
                     assert!((&u * &u).mod_floor(n) == v.mod_floor(n));
+
+                    // The same relation can come up again if an a is reused;
+                    // a duplicate only produces a trivial dependency
+                    if !seen_v.insert(v.clone()) {
+                        continue;
+                    }
 
                     println!("Smooth relations {}", smooth_numbers.len());
                     // println!("CSR row {:?}", factor_indices);
@@ -824,7 +835,11 @@ fn siqs_sieve_parallel(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(
         }
         poly_num += 1;
 
-        if poly_num > 2i32.pow(b_arr.len() as u32 - 1) {
+        // An a with s primes gives 2^(s-1) distinct polynomials: the first one
+        // plus siqs_next_poly for i = 1 .. 2^(s-1) - 1. Going one further
+        // flips the sign of B_s, which mirrors an earlier polynomial (b -> -b)
+        // and only repeats its relations.
+        if poly_num >= 2i32.pow(b_arr.len() as u32 - 1) {
             poly_num = 0;
         }
 
