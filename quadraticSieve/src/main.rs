@@ -9,7 +9,6 @@ use bitvec::prelude::*;
 use std::time::Instant;
 use num_integer::Roots;
 use rand::Rng;
-use std::sync::Arc;
 
 fn integer_sqrt(n: &BigInt) -> BigInt {
     if *n <= BigInt::zero() {
@@ -742,83 +741,50 @@ fn siqs_next_poly(
     siqs_make_polys(n, &g.a, &b)
 }
 
-/// Main sieving function for SIQS
-/// `lp_multiplier`: large primes up to this multiple of the largest factor
-/// base prime are kept in partial relations; 1 turns that off.
-fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64, lp_multiplier: u64) -> (Vec<(BigInt, BigInt, Exponents)>, Vec<BTreeSet<usize>>) {
-    let setup_start = Instant::now();
+/// Read-only data shared by all sieving threads
+struct SieveShared<'a> {
+    n: &'a BigInt,
+    factor_base: &'a Vec<i64>,
+    mod_squares: Vec<Vec<i64>>,
+    /// Rounded log2 of each factor base prime
+    logs: Vec<u8>,
+    /// Sieve value at which a position becomes a candidate
+    limit: u8,
+    range: i64,
+    large_prime_bound: u64,
+    /// Factor base indices first_sieved..small_end are block sieved
+    first_sieved: usize,
+    small_end: usize,
+}
 
-    let mut expected_relations = factor_base.len() + 100;
-    while expected_relations % 256 != 0 {
-        expected_relations += 1;
-    }
+/// A relation found by a sieving thread: u, v = g(x) with u^2 = v (mod n),
+/// v's exponents and odd-exponent indices, and its large prime (1 if none)
+type FoundRelation = (BigInt, BigInt, Exponents, BTreeSet<usize>, u64);
 
-    let mut mod_squares: Vec<Vec<i64>> = Vec::new();
-    for &p in factor_base.iter() {
-        let solutions = modular_sqrt(n, p);
-        mod_squares.push(solutions);
-    }
-
-    // The sieve array holds sums of rounded log2(p), not the values g(x)
-    // themselves. Those sums are bounded by about log2(M * sqrt(n)), roughly
-    // 150 for an 80-digit n, so a u8 is enough (saturating on overflow).
-    let mut logs = vec![0u8; factor_base.len()];
-    for (i, &p) in factor_base.iter().enumerate() {
-        logs[i] = (p as f64).log2().round() as u8;
-    }
-
-    // Large prime variation: also keep relations that are smooth apart from one
-    // prime L <= large_prime_bound ("partials"). Two partials with the same L
-    // multiply to a full relation, since L^2 is a square.
-    let p_max = *factor_base.last().unwrap() as u64;
-    let large_prime_bound = (p_max * lp_multiplier).min(p_max * p_max - 1);
-
-    // A position is a candidate when its log sum reaches this threshold.
-    // It depends only on n and the interval, so compute it once. The slack
-    // covers the unsieved small primes and rounding, plus room for a large
-    // prime.
-    let slack = 25 + (lp_multiplier as f64).log2().round() as u64;
-    let limit: u8 = ((range * n.sqrt()).bits() - 1 - slack).min(u8::MAX as u64) as u8;
+/// One sieving thread. Works through its own polynomial families (each
+/// thread picks its own random a) and sends every relation it finds, full or
+/// partial, to the collecting thread. Stops when `done` is set or the
+/// receiver is gone.
+fn siqs_worker(shared: &SieveShared, done: &std::sync::atomic::AtomicBool, tx: std::sync::mpsc::Sender<FoundRelation>) -> SieveProfile {
+    use std::sync::atomic::Ordering;
+    let SieveShared { n, factor_base, range, limit, first_sieved, small_end, .. } = *shared;
+    let logs = &shared.logs;
 
     // Reused for every polynomial instead of being reallocated
     let mut sieve_arr: Vec<u8> = vec![0; 2 * range as usize + 1];
-
-    // Primes up to 20 are not sieved (they contribute little and cost the
-    // most). Factor base indices first_sieved..small_end are below
-    // SIEVE_BLOCK and are block sieved; next_hit holds their next positions.
-    let first_sieved = factor_base.partition_point(|&p| p <= 20);
-    let small_end = factor_base.partition_point(|&p| (p as usize) < SIEVE_BLOCK).max(first_sieved);
     let mut next_hit: Vec<[usize; 2]> = vec![[usize::MAX; 2]; small_end];
 
-    let mut relations_count = 0;
     let mut poly_num = 0;
-    let mut g = Poly {
-        coefficients: Vec::new(),
-        a: BigInt::from(0),
-        b: BigInt::from(0)
-    };
-    let mut h = Poly {
-        coefficients: Vec::new(),
-        a: BigInt::from(0),
-        b: BigInt::from(0)
-    };
+    let mut g = Poly { coefficients: Vec::new(), a: BigInt::zero(), b: BigInt::zero() };
+    let mut h = Poly { coefficients: Vec::new(), a: BigInt::zero(), b: BigInt::zero() };
     let mut b_arr = Vec::new();
     let mut roots = SieveRoots { root1: Vec::new(), root2: Vec::new(), bainv: Vec::new() };
-
-    let mut smooth_numbers = Vec::new();
-    let mut csr_matrix: Vec<BTreeSet<usize>> = Vec::new();
-    let mut seen_v: HashSet<BigInt> = HashSet::new();
-    // First partial relation seen for each large prime
-    let mut partials: std::collections::HashMap<u64, (BigInt, BigInt, Exponents)> = std::collections::HashMap::new();
-    let (mut full_count, mut combined_count) = (0, 0);
     let mut profile = SieveProfile::default();
-    println!("Sieve profile: setup {:?}", setup_start.elapsed());
-    let loop_start = Instant::now();
 
-    'polys: while relations_count < expected_relations {
+    'polys: while !done.load(Ordering::Relaxed) {
         let t = Instant::now();
         if poly_num == 0 {
-            (g, h, b_arr, roots) = siqs_first_poly(n, range, factor_base, &mod_squares);
+            (g, h, b_arr, roots) = siqs_first_poly(n, range, factor_base, &shared.mod_squares);
         } else {
             (g, h) = siqs_next_poly(n, factor_base, poly_num, g, &b_arr, &mut roots);
         }
@@ -876,15 +842,13 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64, lp_multiplier: u64
             }
             let logp = logs[i];
             for r in [roots.root1[i], roots.root2[i]] {
-                // Index j in the array corresponds to x = j - range; first x = r (mod p)
                 let start = (r as i64 + range).rem_euclid(p) as usize;
-                for j in (start..sieve_arr.len()).step_by(p as usize) {
+                for j in (start..len).step_by(p as usize) {
                     let cell = &mut sieve_arr[j];
                     *cell = cell.saturating_add(logp);
                 }
             }
         }
-
         profile.sieve_time += t.elapsed();
 
         let t_scan = Instant::now();
@@ -895,259 +859,156 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64, lp_multiplier: u64
                 continue;
             }
             for (k, &val) in cells.iter().enumerate() {
-                if val >= limit {
-                    let i = block * 64 + k;
-                    profile.candidates += 1;
-                    let _timer = AddElapsed(&mut profile.check_time, Instant::now());
-                    let x = i as i64 - range;
-                    let gx = eval_poly(&g.coefficients, x);
-
-                    // println!("passed the threshold");
-                    // println!("val = {}", val);
-                    // println!("threshold = {:?}", limit);
-
-                    if let Some((factor_exponents, factor_indices, cofactor)) = siqs_trial_division(gx.clone(), factor_base, &roots, x, large_prime_bound) {
-                        let u = eval_poly(&h.coefficients, x);
-                        let v = gx;
-                        // v may be negative, so compare canonical residues
-                        assert!((&u * &u).mod_floor(n) == v.mod_floor(n));
-
-                        // The same relation can come up again if an a is reused;
-                        // a duplicate only produces a trivial dependency
-                        if !seen_v.insert(v.clone()) {
-                            continue;
-                        }
-
-                        let (u, v, factor_exponents, factor_indices) = if cofactor == 1 {
-                            full_count += 1;
-                            (u, v, factor_exponents, factor_indices)
-                        } else {
-                            match partials.entry(cofactor) {
-                                std::collections::hash_map::Entry::Vacant(e) => {
-                                    e.insert((u, v, factor_exponents));
-                                    continue;
-                                }
-                                std::collections::hash_map::Entry::Occupied(e) => {
-                                    // u1^2 = s1 L and u2^2 = s2 L (mod n), so
-                                    // (u1 u2 / L)^2 = s1 s2 (mod n), which is smooth
-                                    let (u1, v1, e1) = e.get();
-                                    let l = BigInt::from(cofactor);
-                                    let u = (u1 * &u * inv_mod(&l, n)).mod_floor(n);
-                                    let v = (v1 / &l) * (&v / &l);
-                                    assert!((&u * &u).mod_floor(n) == v.mod_floor(n));
-                                    let exponents = add_exponents(e1, &factor_exponents);
-                                    let indices: BTreeSet<usize> = exponents.iter().filter(|&&(_, e)| e % 2 == 1).map(|&(i, _)| i as usize).collect();
-                                    combined_count += 1;
-                                    (u, v, exponents, indices)
-                                }
-                            }
-                        };
-
-                        if smooth_numbers.len() % 100 == 0 {
-                            println!("Smooth relations {} ({} full, {} from {} large primes)",
-                                smooth_numbers.len(), full_count, combined_count, partials.len());
-                        }
-
-                        smooth_numbers.push((u, v, factor_exponents));
-                        csr_matrix.push(factor_indices);
-                        relations_count += 1;
-                        if smooth_numbers.len() >= expected_relations {
-                            break 'polys;
-                        }
+                if val < limit {
+                    continue;
+                }
+                profile.candidates += 1;
+                let _timer = AddElapsed(&mut profile.check_time, Instant::now());
+                let x = (block * 64 + k) as i64 - range;
+                let gx = eval_poly(&g.coefficients, x);
+                if let Some((exponents, indices, cofactor)) = siqs_trial_division(gx.clone(), factor_base, &roots, x, shared.large_prime_bound) {
+                    let u = eval_poly(&h.coefficients, x);
+                    // v = g(x) may be negative, so compare canonical residues
+                    assert!((&u * &u).mod_floor(n) == gx.mod_floor(n));
+                    if tx.send((u, gx, exponents, indices, cofactor)).is_err() {
+                        break 'polys;
                     }
-
                 }
             }
         }
         profile.scan_time += t_scan.elapsed();
     }
-
-    println!("Sieve profile: polynomial loop {:?}", loop_start.elapsed());
-    println!("Sieve profile: {} polynomials, {} candidates, {} full + {} combined relations, {} partials",
-        profile.polys, profile.candidates, full_count, combined_count, partials.len());
-    println!("Sieve profile: polynomials {:?}, sieving {:?}, scanning {:?} of which checking candidates {:?}",
-        profile.poly_time, profile.sieve_time, profile.scan_time, profile.check_time);
-
-    (smooth_numbers, csr_matrix)
+    profile
 }
 
-/// Main sieving function for SIQS with parallelization
-fn siqs_sieve_parallel(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, BigInt, Exponents)>, Vec<BTreeSet<usize>>) {
-    use rayon::prelude::*;
-    use std::sync::{Arc, Mutex};
-    
-    // Define number of threads to use
-    let num_threads = 4; // Adjust based on your system
+/// Main sieving function for SIQS
+/// `lp_multiplier`: large primes up to this multiple of the largest factor
+/// base prime are kept in partial relations; 1 turns that off.
+/// `threads` sieving threads run independent polynomial families; this
+/// thread collects their relations, combines partials and stops them.
+fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64, lp_multiplier: u64, threads: usize) -> (Vec<(BigInt, BigInt, Exponents)>, Vec<BTreeSet<usize>>) {
+    let setup_start = Instant::now();
 
     let mut expected_relations = factor_base.len() + 100;
     while expected_relations % 256 != 0 {
         expected_relations += 1;
     }
 
-    let mut mod_squares: Vec<Vec<i64>> = Vec::new();
-    for &p in factor_base.iter() {
-        let solutions = modular_sqrt(n, p);
-        mod_squares.push(solutions);
-    }
+    let mod_squares: Vec<Vec<i64>> = factor_base.iter().map(|&p| modular_sqrt(n, p)).collect();
 
-    let mut logs = vec![0u8; factor_base.len()];
-    for (i, &p) in factor_base.iter().enumerate() {
-        logs[i] = (p as f64).log2().round() as u8;
-    }
-    let limit: u8 = ((range * n.sqrt()).bits() - 1 - 25).min(u8::MAX as u64) as u8;
+    // The sieve array holds sums of rounded log2(p), not the values g(x)
+    // themselves. Those sums are bounded by about log2(M * sqrt(n)), roughly
+    // 150 for an 80-digit n, so a u8 is enough (saturating on overflow).
+    let logs: Vec<u8> = factor_base.iter().map(|&p| (p as f64).log2().round() as u8).collect();
 
-    let n_arc = Arc::new(n.clone());
-    let factor_base_arc = Arc::new(factor_base.clone());
-    let logs_arc = Arc::new(logs);
-    let mod_squares_arc = Arc::new(mod_squares);
+    // Large prime variation: also keep relations that are smooth apart from one
+    // prime L <= large_prime_bound ("partials"). Two partials with the same L
+    // multiply to a full relation, since L^2 is a square.
+    let p_max = *factor_base.last().unwrap() as u64;
+    let large_prime_bound = (p_max * lp_multiplier).min(p_max * p_max - 1);
 
-    let smooth_numbers = Arc::new(Mutex::new(Vec::new()));
-    let csr_matrix = Arc::new(Mutex::new(Vec::new()));
-    let relations_count = Arc::new(Mutex::new(0));
+    // A position is a candidate when its log sum reaches this threshold.
+    // It depends only on n and the interval, so compute it once. The slack
+    // covers the unsieved small primes and rounding, plus room for a large
+    // prime.
+    let slack = 25 + (lp_multiplier as f64).log2().round() as u64;
+    let limit: u8 = ((range * n.sqrt()).bits() - 1 - slack).min(u8::MAX as u64) as u8;
 
-    let mut poly_num = 0;
-    let mut g = Poly {
-        coefficients: Vec::new(),
-        a: BigInt::from(0),
-        b: BigInt::from(0)
-    };
-    let mut h = Poly {
-        coefficients: Vec::new(),
-        a: BigInt::from(0),
-        b: BigInt::from(0)
-    };
-    let mut b_arr = Vec::new();
-    let mut roots = SieveRoots { root1: Vec::new(), root2: Vec::new(), bainv: Vec::new() };
+    // Primes up to 20 are not sieved (they contribute little and cost the
+    // most). Factor base indices first_sieved..small_end are below
+    // SIEVE_BLOCK and are block sieved.
+    let first_sieved = factor_base.partition_point(|&p| p <= 20);
+    let small_end = factor_base.partition_point(|&p| (p as usize) < SIEVE_BLOCK).max(first_sieved);
 
-    while *relations_count.lock().unwrap() < expected_relations {
-        if poly_num == 0 {
-            (g, h, b_arr, roots) = siqs_first_poly(&n_arc, range, &factor_base_arc, &mod_squares_arc);
-        } else {
-            (g, h) = siqs_next_poly(&n_arc, &factor_base_arc, poly_num, g, &b_arr, &mut roots);
-        }
-        poly_num += 1;
+    let shared = SieveShared { n, factor_base, mod_squares, logs, limit, range, large_prime_bound, first_sieved, small_end };
 
-        // An a with s primes gives 2^(s-1) distinct polynomials: the first one
-        // plus siqs_next_poly for i = 1 .. 2^(s-1) - 1. Going one further
-        // flips the sign of B_s, which mirrors an earlier polynomial (b -> -b)
-        // and only repeats its relations.
-        if poly_num >= 2i32.pow(b_arr.len() as u32 - 1) {
-            poly_num = 0;
-        }
+    let mut smooth_numbers = Vec::new();
+    let mut csr_matrix: Vec<BTreeSet<usize>> = Vec::new();
+    let mut seen_v: HashSet<BigInt> = HashSet::new();
+    // First partial relation seen for each large prime
+    let mut partials: std::collections::HashMap<u64, (BigInt, BigInt, Exponents)> = std::collections::HashMap::new();
+    let (mut full_count, mut combined_count) = (0, 0);
+    let mut profile = SieveProfile::default();
+    println!("Sieve profile: setup {:?}", setup_start.elapsed());
+    let loop_start = Instant::now();
 
-        // Create sieve array in parallel
-        let sieve_arr = {
-            let mut sieve_arr: Vec<u8> = vec![0; 2 * range as usize + 1];
-            
-            // Split factor base into chunks for parallelization
-            let chunk_size = (factor_base_arc.len() / num_threads).max(1);
-            
-            let sieve_chunks: Vec<_> = (0..factor_base_arc.len())
-                .collect::<Vec<_>>()
-                .chunks(chunk_size)
-                .map(|chunk| chunk.to_vec())
-                .collect();
-                
-            let sieve_results: Vec<Vec<(usize, u8)>> = sieve_chunks.par_iter()
-                .map(|indices| {
-                    let mut local_results = Vec::new();
-                    
-                    for &i in indices {
-                        let p = factor_base_arc[i];
-                        if roots.root1[i] == NO_ROOT || p <= 20 {
-                            continue;
-                        }
-                        let end = (2 * range + 1) as usize;
-                        for r in [roots.root1[i], roots.root2[i]] {
-                            let start = (r as i64 + range).rem_euclid(p) as usize;
-                            for j in (start..end).step_by(p as usize) {
-                                local_results.push((j, logs_arc[i]));
-                            }
-                        }
-                    }
-                    
-                    local_results
-                })
-                .collect();
-                
-            // Combine results from all threads
-            for chunk_results in sieve_results {
-                for (idx, value) in chunk_results {
-                    if idx < sieve_arr.len() {
-                        sieve_arr[idx] = sieve_arr[idx].saturating_add(value);
-                    }
-                }
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel::<FoundRelation>();
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                let tx = tx.clone();
+                let (shared, done) = (&shared, &done);
+                scope.spawn(move || siqs_worker(shared, done, tx))
+            })
+            .collect();
+        drop(tx);
+
+        for (u, v, exponents, indices, cofactor) in rx.iter() {
+            // The same relation can come up again if an a is reused (also by
+            // two threads); a duplicate only produces a trivial dependency
+            if !seen_v.insert(v.clone()) {
+                continue;
             }
 
-            sieve_arr
-        };
+            let (u, v, exponents, indices) = if cofactor == 1 {
+                full_count += 1;
+                (u, v, exponents, indices)
+            } else {
+                match partials.entry(cofactor) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert((u, v, exponents));
+                        continue;
+                    }
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        // u1^2 = s1 L and u2^2 = s2 L (mod n), so
+                        // (u1 u2 / L)^2 = s1 s2 (mod n), which is smooth
+                        let (u1, v1, e1) = e.get();
+                        let l = BigInt::from(cofactor);
+                        let u = (u1 * &u * inv_mod(&l, n)).mod_floor(n);
+                        let v = (v1 / &l) * (&v / &l);
+                        assert!((&u * &u).mod_floor(n) == v.mod_floor(n));
+                        let exponents = add_exponents(e1, &exponents);
+                        let indices: BTreeSet<usize> = exponents.iter().filter(|&&(_, e)| e % 2 == 1).map(|&(i, _)| i as usize).collect();
+                        combined_count += 1;
+                        (u, v, exponents, indices)
+                    }
+                }
+            };
 
-        let g_arc = Arc::new(g.clone());
-        let h_arc = Arc::new(h.clone());
-        
-        // Process sieve array in parallel chunks
-        let chunk_size = (sieve_arr.len() / num_threads).max(1);
-        (0..sieve_arr.len()).collect::<Vec<_>>()
-            .par_chunks(chunk_size)
-            .for_each(|chunk| {
-                let mut local_smooths = Vec::new();
-                let mut local_csr = Vec::new();
-                
-                for &i in chunk {
-                    if sieve_arr[i] >= limit {
-                        let x = i as i64 - range;
-                        let gx = eval_poly(&g_arc.coefficients, x);
-                        
-                        // Using the trial division function with the shared factor_base_arc
-                        if let Some((factor_exponents, factor_indices, _)) = siqs_trial_division(gx.clone(), &factor_base_arc, &roots, x, 1) {
-                            let u = eval_poly(&h_arc.coefficients, x);
-                            let v = gx;
-                            
-                            // We skip the assertion in parallel code to avoid issues with locks
-                            // assert!((&u * &u) % n_arc == &v % n_arc);
-                            
-                            local_smooths.push((u, v, factor_exponents));
-                            local_csr.push(factor_indices);
-                        }
-                    }
-                }
-                
-                // Acquire lock only once to add all local results
-                if !local_smooths.is_empty() {
-                    let mut smooth_lock = smooth_numbers.lock().unwrap();
-                    let mut csr_lock = csr_matrix.lock().unwrap();
-                    let mut count_lock = relations_count.lock().unwrap();
-                    
-                    for i in 0..local_smooths.len() {
-                        smooth_lock.push(local_smooths[i].clone());
-                        csr_lock.push(local_csr[i].clone());
-                        *count_lock += 1;
-                        
-                        println!("Smooth relations {}", smooth_lock.len());
-                    }
-                }
-            });
-        
-        // Early exit if we have enough relations
-        if *relations_count.lock().unwrap() >= expected_relations {
-            break;
+            if smooth_numbers.len() % 100 == 0 {
+                println!("Smooth relations {} ({} full, {} from {} large primes)",
+                    smooth_numbers.len(), full_count, combined_count, partials.len());
+            }
+
+            smooth_numbers.push((u, v, exponents));
+            csr_matrix.push(indices);
+            if smooth_numbers.len() >= expected_relations {
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
         }
-    }
+        // Dropping the receiver also makes any worker blocked on send return
+        drop(rx);
 
-    // Fix the borrowing issue by extracting the data before returning
-    // Create local copies of the data before returning
-    let final_smooth_numbers = {
-        let lock = smooth_numbers.lock().unwrap();
-        lock.clone()
-    };
-    
-    let final_csr_matrix = {
-        let lock = csr_matrix.lock().unwrap();
-        lock.clone()
-    };
+        for worker in workers {
+            let p = worker.join().expect("sieving thread panicked");
+            profile.polys += p.polys;
+            profile.candidates += p.candidates;
+            profile.poly_time += p.poly_time;
+            profile.sieve_time += p.sieve_time;
+            profile.scan_time += p.scan_time;
+            profile.check_time += p.check_time;
+        }
+    });
 
-    // Return the collected results
-    (final_smooth_numbers, final_csr_matrix)
+    println!("Sieve profile: polynomial loop {:?} on {} threads", loop_start.elapsed(), threads);
+    println!("Sieve profile: {} polynomials, {} candidates, {} full + {} combined relations, {} partials",
+        profile.polys, profile.candidates, full_count, combined_count, partials.len());
+    println!("Sieve profile (summed over threads): polynomials {:?}, sieving {:?}, scanning {:?} of which checking candidates {:?}",
+        profile.poly_time, profile.sieve_time, profile.scan_time, profile.check_time);
+
+    (smooth_numbers, csr_matrix)
 }
 
 
@@ -1779,6 +1640,8 @@ struct Options {
     factor_base_size: Option<usize>,
     sieve_range: Option<i64>,
     lp_multiplier: Option<u64>,
+    /// Sieving threads (default: all logical CPUs)
+    threads: Option<usize>,
 }
 
 /// Factors n.
@@ -1788,7 +1651,8 @@ fn quadratic_sieve(n: BigInt, options: &Options) -> Option<(BigInt, BigInt)> {
     let factor_base_size = options.factor_base_size.unwrap_or(factor_base_size);
     let sieve_range = options.sieve_range.unwrap_or(sieve_range);
     let lp_multiplier = options.lp_multiplier.unwrap_or(lp_multiplier);
-    println!("Factor base size {}; Sieve range {}; Large prime multiplier {}", factor_base_size, sieve_range, lp_multiplier);
+    let threads = options.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |t| t.get()));
+    println!("Factor base size {}; Sieve range {}; Large prime multiplier {}; Threads {}", factor_base_size, sieve_range, lp_multiplier, threads);
 
     let mut factor_base = generate_factor_base(&n, factor_base_size);
 
@@ -1796,7 +1660,7 @@ fn quadratic_sieve(n: BigInt, options: &Options) -> Option<(BigInt, BigInt)> {
 
     let start_sieve = Instant::now();
     // let (smooth_numbers, mut exponent_matrix, mut csr_matrix) = sieve_segment(&n, &factor_base, sieve_range);
-    let (smooth_numbers, csr_matrix) = siqs_sieve(&n, &factor_base, sieve_range, lp_multiplier);
+    let (smooth_numbers, csr_matrix) = siqs_sieve(&n, &factor_base, sieve_range, lp_multiplier, threads);
     println!("Sieving took {:?}", start_sieve.elapsed());
 
     if smooth_numbers.len() < factor_base.len() - 2 {
@@ -1860,10 +1724,11 @@ fn quadratic_sieve(n: BigInt, options: &Options) -> Option<(BigInt, BigInt)> {
 fn main() {
     use std::str::FromStr;
 
-    // Usage: quadraticSieve [--no-reduce] [--fb=N] [--m=N] [--lp=N] [n]
+    // Usage: quadraticSieve [--no-reduce] [--fb=N] [--m=N] [--lp=N] [--threads=N] [n]
     //   --no-reduce  skip structured Gaussian elimination before the dense one
     //   --fb, --m    factor base size and sieve half-width M (default: by size of n)
     //   --lp         large prime multiplier (1 turns large primes off)
+    //   --threads    sieving threads (default: all logical CPUs)
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut options = Options { reduce: true, ..Default::default() };
     for arg in args.iter().filter(|a| a.starts_with("--")) {
@@ -1873,6 +1738,7 @@ fn main() {
             "--fb" => options.factor_base_size = Some(value.parse().expect("--fb=N")),
             "--m" => options.sieve_range = Some(value.parse().expect("--m=N")),
             "--lp" => options.lp_multiplier = Some(value.parse().expect("--lp=N")),
+            "--threads" => options.threads = Some(value.parse::<usize>().expect("--threads=N").max(1)),
             _ => panic!("unknown option {}", arg),
         }
     }
