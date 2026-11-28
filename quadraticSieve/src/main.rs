@@ -649,6 +649,9 @@ fn add_exponents(a: &Exponents, b: &Exponents) -> Exponents {
 /// Marks a factor base prime that divides a, and is therefore not sieved
 const NO_ROOT: u32 = u32::MAX;
 
+/// Block size for sieving small primes: the L1 data cache size
+const SIEVE_BLOCK: usize = 32 * 1024;
+
 /// Where the sieving time goes, summed over all polynomials
 #[derive(Default)]
 struct SieveProfile {
@@ -780,6 +783,13 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64, lp_multiplier: u64
     // Reused for every polynomial instead of being reallocated
     let mut sieve_arr: Vec<u8> = vec![0; 2 * range as usize + 1];
 
+    // Primes up to 20 are not sieved (they contribute little and cost the
+    // most). Factor base indices first_sieved..small_end are below
+    // SIEVE_BLOCK and are block sieved; next_hit holds their next positions.
+    let first_sieved = factor_base.partition_point(|&p| p <= 20);
+    let small_end = factor_base.partition_point(|&p| (p as usize) < SIEVE_BLOCK).max(first_sieved);
+    let mut next_hit: Vec<[usize; 2]> = vec![[usize::MAX; 2]; small_end];
+
     let mut relations_count = 0;
     let mut poly_num = 0;
     let mut g = Poly {
@@ -826,8 +836,42 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64, lp_multiplier: u64
 
         let t = Instant::now();
         sieve_arr.fill(0);
-        for (i, &p) in factor_base.iter().enumerate() {
-            if roots.root1[i] == NO_ROOT || p <= 20 {
+        let len = sieve_arr.len();
+
+        // Primes below SIEVE_BLOCK hit every block of the array many times.
+        // Sieve them one cache-sized block at a time, so each block is loaded
+        // into L1 once instead of once per prime, keeping each root's next
+        // position between blocks. Index j in the array is x = j - range.
+        for i in first_sieved..small_end {
+            next_hit[i] = if roots.root1[i] == NO_ROOT {
+                [usize::MAX; 2]
+            } else {
+                let p = factor_base[i];
+                [(roots.root1[i] as i64 + range).rem_euclid(p) as usize,
+                 (roots.root2[i] as i64 + range).rem_euclid(p) as usize]
+            };
+        }
+        for block_end in (SIEVE_BLOCK..len + SIEVE_BLOCK).step_by(SIEVE_BLOCK) {
+            let block_end = block_end.min(len);
+            for i in first_sieved..small_end {
+                let p = factor_base[i] as usize;
+                let logp = logs[i];
+                for k in 0..2 {
+                    let mut j = next_hit[i][k];
+                    while j < block_end {
+                        let cell = &mut sieve_arr[j];
+                        *cell = cell.saturating_add(logp);
+                        j += p;
+                    }
+                    next_hit[i][k] = j;
+                }
+            }
+        }
+
+        // Larger primes hit a block at most a couple of times: one pass each
+        for i in small_end..factor_base.len() {
+            let p = factor_base[i];
+            if roots.root1[i] == NO_ROOT {
                 continue;
             }
             let logp = logs[i];
