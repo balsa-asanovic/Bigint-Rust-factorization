@@ -6,7 +6,7 @@ and appends one row per run to results.csv.
 Usage (from the quadraticSieve directory, after `cargo build --release`):
     python bench/run_bench.py --label baseline
     python bench/run_bench.py --label u8-sieve --min-digits 40 --max-digits 70 --runs 3
-    python bench/run_bench.py --label fb20k --args "--fb=20000" --out sweep.csv
+    python bench/run_bench.py --label fb20k "--args=--fb=20000" --out sweep.csv
 
 The parser relies on these lines in the program's output; keep them stable:
     "Sieving took <Duration>"

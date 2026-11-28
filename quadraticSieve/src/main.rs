@@ -386,28 +386,47 @@ fn extended_euclid(a: &BigInt, b: &BigInt) -> (BigInt, BigInt, BigInt) {
     (y - (b / a) * &x, x, gcd)
 }
 
-/// Function used to chose the size of factor base
-/// And range for the sieve based on number of the
-/// digits of the number to factor
-fn siqs_choose_parameters(d: usize) -> (usize, i64) {
-    match d {
-        0..=34 => (200, 65536),
-        35..=36 => (300, 65536),
-        37..=38 => (400, 65536),
-        39..=40 => (500, 65536),
-        41..=42 => (600, 65536),
-        43..=44 => (700, 65536),
-        45..=48 => (1000, 65536),
-        49..=52 => (1200, 65536),
-        53..=56 => (2000, 65536 * 3),
-        57..=60 => (4000, 65536 * 3),
-        61..=66 => (6000, 65536 * 3),
-        67..=74 => (10000, 65536 * 3),
-        75..=80 => (30000, 65536 * 3),
-        81..=88 => (50000, 65536 * 3),
-        89..=94 => (60000, 65536 * 9),
-        _ => (100000, 65536 * 9),
-    }
+/// Sieve parameters by size of n: (digits, factor base size, sieve half-width
+/// M, large prime multiplier). The factor base size is interpolated linearly
+/// between rows on the exact size of n (in fractional digits); M and the
+/// multiplier come from the row at or below n, since M should stay a multiple
+/// of 65536. "Digits" here is log10(n), so a 70-digit n is at about 69.5.
+/// The rows at 69, 74 and 79 were tuned by sweeps (bench/sweep.csv); the
+/// optimum is flat, e.g. 15k-20k primes are within 2% of each other at 70 digits.
+const SIQS_PARAMETERS: &[(f64, usize, i64, u64)] = &[
+    (30.0, 200, 65536, 64),
+    (35.0, 300, 65536, 64),
+    (37.0, 400, 65536, 64),
+    (39.0, 500, 65536, 64),
+    (41.0, 600, 65536, 64),
+    (43.0, 700, 65536, 64),
+    (45.0, 1000, 65536, 64),
+    (49.0, 1200, 65536, 64),
+    (53.0, 2000, 65536 * 3, 64),
+    (57.0, 4000, 65536 * 3, 64),
+    (61.0, 6000, 65536 * 3, 64),
+    (69.0, 15000, 65536 * 3, 64),
+    (74.0, 22000, 65536 * 3, 64),
+    (79.0, 40000, 65536 * 3, 64),
+    (88.0, 55000, 65536 * 3, 64),
+    (94.0, 60000, 65536 * 9, 64),
+    (100.0, 100000, 65536 * 9, 64),
+];
+
+/// Factor base size, sieve half-width M and large prime multiplier for n
+fn siqs_choose_parameters(n: &BigInt) -> (usize, i64, u64) {
+    let digits = n.bits() as f64 * std::f64::consts::LOG10_2;
+    let table = SIQS_PARAMETERS;
+    let i = table.iter().rposition(|row| row.0 <= digits).unwrap_or(0);
+    let (d0, fb0, m, lp) = table[i];
+    let fb = match table.get(i + 1) {
+        Some(&(d1, fb1, _, _)) if digits > d0 => {
+            let t = (digits - d0) / (d1 - d0);
+            (fb0 as f64 + t * (fb1 as f64 - fb0 as f64)).round() as usize
+        }
+        _ => fb0,
+    };
+    (fb, m, lp)
 }
 
 /// Check if number can be factored with primes from factor base
@@ -1721,11 +1740,10 @@ struct Options {
 /// Factors n.
 fn quadratic_sieve(n: BigInt, options: &Options) -> Option<(BigInt, BigInt)> {
     let reduce = options.reduce;
-    let num_digits = n.to_str_radix(10).len();
-    let (factor_base_size, sieve_range) = siqs_choose_parameters(num_digits);
+    let (factor_base_size, sieve_range, lp_multiplier) = siqs_choose_parameters(&n);
     let factor_base_size = options.factor_base_size.unwrap_or(factor_base_size);
     let sieve_range = options.sieve_range.unwrap_or(sieve_range);
-    let lp_multiplier = options.lp_multiplier.unwrap_or(64);
+    let lp_multiplier = options.lp_multiplier.unwrap_or(lp_multiplier);
     println!("Factor base size {}; Sieve range {}; Large prime multiplier {}", factor_base_size, sieve_range, lp_multiplier);
 
     let mut factor_base = generate_factor_base(&n, factor_base_size);
