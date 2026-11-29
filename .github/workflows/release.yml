@@ -26,11 +26,15 @@ jobs:
           # Oldest supported Ubuntu runner, so the binaries need an older glibc
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-          - os: macos-14
+          # Apple Silicon runner; the Intel build is cross-compiled
+          - os: macos-latest
             target: aarch64-apple-darwin
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
+    env:
+      # Oldest macOS the binaries support, matching LSMinimumSystemVersion
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
