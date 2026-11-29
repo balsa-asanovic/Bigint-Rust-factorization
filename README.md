@@ -31,7 +31,7 @@ The programs are not code-signed, so the first start shows a warning:
 
 ### Desktop app
 
-Enter a number, pick a method and press **Factor**. The progress bar shows how far the run is and roughly how long is left; for Fermat's method and Pollard's rho the time needed can't be known in advance, so they show an iteration count instead. **Cancel** stops a run at any point.
+Enter a number, pick a method and press **Factor** (or **Enter**). The progress bar shows how far the run is and roughly how long is left; for Fermat's method and Pollard's rho the time needed can't be known in advance, so they show an iteration count instead. **Cancel** (or **Esc**) stops a run at any point, and each result can be copied. The app has the same look and keyboard shortcuts as the terminal screen: ↑/↓ to change the method, +/- for threads.
 
 ### Command line
 
