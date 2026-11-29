@@ -1,0 +1,5 @@
+# Link the Microsoft C runtime into Windows executables instead of needing
+# VCRUNTIME140.dll from the Visual C++ Redistributable, so they run on a
+# fresh Windows 10/11 with nothing installed.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
