@@ -1379,6 +1379,7 @@ dependencies = [
 name = "factorize-gui"
 version = "1.0.1"
 dependencies = [
+ "arboard",
  "eframe",
  "factorization",
  "num-bigint",
