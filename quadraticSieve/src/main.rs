@@ -150,8 +150,36 @@ fn approximate_log(n: &BigInt) -> f64 {
     }
 }
 
-/// Compute n mod p (p fits in i64, so we can reduce n to a i64 as well)
+/// Inverse of a mod p for 0 < a < p and gcd(a, p) = 1, by the extended
+/// Euclidean algorithm on u32 (cheaper than a^(p-2) mod p).
+fn inverse_mod_u32(a: u32, p: u32) -> u32 {
+    let (mut r0, mut r1) = (p as i64, a as i64);
+    let (mut t0, mut t1) = (0i64, 1i64);
+    while r1 != 0 {
+        let q = r0 / r1;
+        (r0, r1) = (r1, r0 - q * r1);
+        (t0, t1) = (t1, t0 - q * t1);
+    }
+    debug_assert_eq!(r0, 1, "{} has no inverse mod {}", a, p);
+    t0.rem_euclid(p as i64) as u32
+}
+
+/// Compute n mod p in [0, p), also for negative n.
+///
+/// For p below 2^32 (every factor base prime) this runs over n's 32-bit
+/// digits with native u64 arithmetic, (r * 2^32 + digit) mod p, instead of a
+/// BigInt division that allocates; starting a new SIQS polynomial family
+/// does this a few times per factor base prime.
 fn mod_i64(n: &num_bigint::BigInt, p: i64) -> i64 {
+    if p > 0 && p <= u32::MAX as i64 {
+        let p = p as u64;
+        let mut r = 0u64;
+        for d in n.magnitude().iter_u32_digits().rev() {
+            r = ((r << 32) | d as u64) % p;
+        }
+        let r = r as i64;
+        return if n.is_negative() && r != 0 { p as i64 - r } else { r };
+    }
     let p_big = p.to_bigint().unwrap();
     // mod_floor gives a result in [0, p) even for negative n, and it fits in i64
     n.mod_floor(&p_big).to_i64().unwrap()
@@ -553,13 +581,16 @@ fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec
         // within a prime gap of target instead of up to a factor of p_max away
         let ideal = (ln_target - approximate_log(&a)).exp();
         if ideal >= 3.0 {
-            let pick = (1..=last)
-                .filter(|i| !q.contains(i))
-                .min_by(|&i, &j| {
-                    let di = (factor_base[i] as f64 / ideal).ln().abs();
-                    let dj = (factor_base[j] as f64 / ideal).ln().abs();
-                    di.partial_cmp(&dj).unwrap()
-                });
+            // The factor base is sorted: find where ideal would go, then take
+            // the nearest unused prime below or above it
+            let at = 1 + factor_base[1..=last].partition_point(|&p| (p as f64) < ideal);
+            let below = (1..at).rev().find(|i| !q.contains(i));
+            let above = (at..=last).find(|i| !q.contains(i));
+            let distance = |i: usize| (factor_base[i] as f64 / ideal).ln().abs();
+            let pick = match (below, above) {
+                (Some(b), Some(a)) => Some(if distance(b) <= distance(a) { b } else { a }),
+                (b, a) => b.or(a),
+            };
             if let Some(p_i) = pick {
                 a *= factor_base[p_i];
                 q.push(p_i);
@@ -611,7 +642,7 @@ fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec
             // p divides a: not sieved with this polynomial family
             continue;
         }
-        let ainv = mod_exp(a_mod_p, p - 2, p) as u64; // p is prime
+        let ainv = inverse_mod_u32(a_mod_p as u32, p as u32) as u64;
         let t = *mod_squares[k].last().unwrap();
         let b_mod_p = mod_i64(&b, p);
         let pu = p as u64;
@@ -674,6 +705,8 @@ struct SieveProfile {
     polys: u64,
     candidates: u64,
     poly_time: std::time::Duration,
+    /// Part of poly_time spent starting a new a (siqs_first_poly)
+    first_poly_time: std::time::Duration,
     sieve_time: std::time::Duration,
     scan_time: std::time::Duration,
     check_time: std::time::Duration,
@@ -718,7 +751,7 @@ fn siqs_make_polys(n: &BigInt, a: &BigInt, b: &BigInt) -> (Poly, Poly) {
 /// polynomials costs one addition mod p per root instead of BigInt arithmetic.
 fn siqs_next_poly(
     n: &BigInt,
-    factor_base: &Vec<i64>,
+    primes: &[u32],
     i: i32,
     g: Poly,
     b_arr: &Vec<BigInt>,
@@ -736,26 +769,67 @@ fn siqs_next_poly(
     let b = if z_positive { &g.b + two_bv } else { &g.b - two_bv };
     debug_assert!(((&b * &b) - n) % &g.a == BigInt::zero(), "b^2 - n must be divisible by a");
 
-    let delta = &roots.bainv[v - 1];
-    for (k, &p) in factor_base.iter().enumerate() {
-        if roots.root1[k] == NO_ROOT {
-            continue;
-        }
-        let p = p as u32;
-        let d = delta[k];
-        if z_positive {
-            // b grew, so roots move down by d
-            roots.root1[k] = if roots.root1[k] >= d { roots.root1[k] - d } else { roots.root1[k] + p - d };
-            roots.root2[k] = if roots.root2[k] >= d { roots.root2[k] - d } else { roots.root2[k] + p - d };
-        } else {
-            let r1 = roots.root1[k] + d;
-            let r2 = roots.root2[k] + d;
-            roots.root1[k] = if r1 >= p { r1 - p } else { r1 };
-            roots.root2[k] = if r2 >= p { r2 - p } else { r2 };
-        }
-    }
+    let SieveRoots { root1, root2, bainv } = roots;
+    update_roots(root1, root2, &bainv[v - 1], primes, z_positive);
 
     siqs_make_polys(n, &g.a, &b)
+}
+
+/// Use AVX2 for the root updates when the CPU has it (cleared by --no-simd)
+static USE_SIMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Moves every sieve root by -d (z_positive: b grew) or +d mod p, leaving
+/// NO_ROOT entries alone. Uses the AVX2 build of the same code when the CPU
+/// supports it, decided at run time, so the binary still runs on CPUs (or
+/// architectures) without AVX2.
+fn update_roots(root1: &mut [u32], root2: &mut [u32], delta: &[u32], primes: &[u32], z_positive: bool) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if USE_SIMD.load(std::sync::atomic::Ordering::Relaxed) && std::is_x86_feature_detected!("avx2") {
+            // Safe: the CPU supports AVX2, checked just above
+            unsafe { update_roots_avx2(root1, root2, delta, primes, z_positive) };
+            return;
+        }
+    }
+    update_roots_kernel(root1, root2, delta, primes, z_positive);
+}
+
+/// The kernel compiled with AVX2 enabled; the compiler vectorises it to
+/// eight roots per instruction. Only call it on a CPU with AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn update_roots_avx2(root1: &mut [u32], root2: &mut [u32], delta: &[u32], primes: &[u32], z_positive: bool) {
+    update_roots_kernel(root1, root2, delta, primes, z_positive);
+}
+
+/// Branchless root update, written so the compiler can vectorise it.
+/// Moving by +d is the same as moving by -(p - d), so both directions
+/// compute t = r - e with e in 1..=p, then add p back when t went negative
+/// (all values are below 2^31, so the sign bit is a borrow flag).
+#[inline(always)]
+fn update_roots_kernel(root1: &mut [u32], root2: &mut [u32], delta: &[u32], primes: &[u32], z_positive: bool) {
+    #[inline(always)]
+    fn step(r: u32, e: u32, p: u32) -> u32 {
+        let t = r.wrapping_sub(e) as i32;
+        let moved = t.wrapping_add((t >> 31) & p as i32) as u32;
+        if r == NO_ROOT { r } else { moved }
+    }
+    let len = primes.len();
+    let (root1, root2, delta) = (&mut root1[..len], &mut root2[..len], &delta[..len]);
+    if z_positive {
+        for k in 0..len {
+            let (d, p) = (delta[k], primes[k]);
+            root1[k] = step(root1[k], d, p);
+            root2[k] = step(root2[k], d, p);
+        }
+    } else {
+        for k in 0..len {
+            let p = primes[k];
+            let e = p - delta[k];
+            root1[k] = step(root1[k], e, p);
+            root2[k] = step(root2[k], e, p);
+        }
+    }
 }
 
 /// Read-only data shared by all sieving threads
@@ -777,6 +851,8 @@ struct SieveShared<'a> {
     range_mod: Vec<u32>,
     /// u64::MAX / p + 1 for each prime, for fastmod_u32
     reciprocals: Vec<u64>,
+    /// The factor base as u32, for the root updates
+    primes: Vec<u32>,
 }
 
 /// A relation found by a sieving thread: u, v = g(x) with u^2 = v (mod n),
@@ -808,8 +884,9 @@ fn siqs_worker(shared: &SieveShared, done: &std::sync::atomic::AtomicBool, tx: s
         let t = Instant::now();
         if poly_num == 0 {
             (g, h, b_arr, roots) = siqs_first_poly(n, range, factor_base, &shared.mod_squares);
+            profile.first_poly_time += t.elapsed();
         } else {
-            (g, h) = siqs_next_poly(n, factor_base, poly_num, g, &b_arr, &mut roots);
+            (g, h) = siqs_next_poly(n, &shared.primes, poly_num, g, &b_arr, &mut roots);
         }
         poly_num += 1;
 
@@ -956,7 +1033,8 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64, lp_multiplier: u64
 
     let range_mod: Vec<u32> = factor_base.iter().map(|&p| (range % p) as u32).collect();
     let reciprocals: Vec<u64> = factor_base.iter().map(|&p| u64::MAX / p as u64 + 1).collect();
-    let shared = SieveShared { n, factor_base, mod_squares, logs, limit, range, large_prime_bound, first_sieved, small_end, range_mod, reciprocals };
+    let primes: Vec<u32> = factor_base.iter().map(|&p| p as u32).collect();
+    let shared = SieveShared { n, factor_base, mod_squares, logs, limit, range, large_prime_bound, first_sieved, small_end, range_mod, reciprocals, primes };
 
     let mut smooth_numbers = Vec::new();
     let mut csr_matrix: Vec<BTreeSet<usize>> = Vec::new();
@@ -1032,6 +1110,7 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64, lp_multiplier: u64
             profile.polys += p.polys;
             profile.candidates += p.candidates;
             profile.poly_time += p.poly_time;
+            profile.first_poly_time += p.first_poly_time;
             profile.sieve_time += p.sieve_time;
             profile.scan_time += p.scan_time;
             profile.check_time += p.check_time;
@@ -1041,8 +1120,8 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64, lp_multiplier: u64
     println!("Sieve profile: polynomial loop {:?} on {} threads", loop_start.elapsed(), threads);
     println!("Sieve profile: {} polynomials, {} candidates, {} full + {} combined relations, {} partials",
         profile.polys, profile.candidates, full_count, combined_count, partials.len());
-    println!("Sieve profile (summed over threads): polynomials {:?}, sieving {:?}, scanning {:?} of which checking candidates {:?}",
-        profile.poly_time, profile.sieve_time, profile.scan_time, profile.check_time);
+    println!("Sieve profile (summed over threads): polynomials {:?} (new a: {:?}), sieving {:?}, scanning {:?} of which checking candidates {:?}",
+        profile.poly_time, profile.first_poly_time, profile.sieve_time, profile.scan_time, profile.check_time);
 
     (smooth_numbers, csr_matrix)
 }
@@ -1810,12 +1889,13 @@ fn quadratic_sieve(n: BigInt, options: &Options) -> Option<(BigInt, BigInt)> {
 fn main() {
     use std::str::FromStr;
 
-    // Usage: quadraticSieve [--no-reduce] [--fb=N] [--m=N] [--lp=N] [--threads=N] [--k=N] [n]
+    // Usage: quadraticSieve [--no-reduce] [--fb=N] [--m=N] [--lp=N] [--threads=N] [--k=N] [--no-simd] [n]
     //   --no-reduce  skip structured Gaussian elimination before the dense one
     //   --fb, --m    factor base size and sieve half-width M (default: by size of n)
     //   --lp         large prime multiplier (1 turns large primes off)
     //   --threads    sieving threads (default: all logical CPUs)
     //   --k          Knuth-Schroeppel multiplier (default: chosen automatically)
+    //   --no-simd    don't use AVX2 even if the CPU has it
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut options = Options { reduce: true, ..Default::default() };
     for arg in args.iter().filter(|a| a.starts_with("--")) {
@@ -1826,6 +1906,7 @@ fn main() {
             "--m" => options.sieve_range = Some(value.parse().expect("--m=N")),
             "--lp" => options.lp_multiplier = Some(value.parse().expect("--lp=N")),
             "--threads" => options.threads = Some(value.parse::<usize>().expect("--threads=N").max(1)),
+            "--no-simd" => USE_SIMD.store(false, std::sync::atomic::Ordering::Relaxed),
             "--k" => options.multiplier = Some(value.parse::<u64>().expect("--k=N").max(1)),
             _ => panic!("unknown option {}", arg),
         }
