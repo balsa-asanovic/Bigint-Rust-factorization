@@ -1,0 +1,13 @@
+[package]
+name = "factorize-gui"
+description = "Desktop app for integer factorization: trial division, Fermat, Pollard's rho, quadratic sieve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+factorization = { path = "../core" }
+num-bigint = "0.4.6"
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "accesskit", "x11", "wayland"] }
