@@ -1,1 +1,3 @@
+/target
+# Kept locally, never committed; its parallel Pollard-Brent now lives in core/src/rho.rs
 pollardRhoParallel/
