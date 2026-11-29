@@ -755,6 +755,9 @@ struct SieveShared<'a> {
     /// Factor base indices first_sieved..small_end are block sieved
     first_sieved: usize,
     small_end: usize,
+    /// range mod p for each prime, so a root's first position in the array
+    /// is found without a division
+    range_mod: Vec<u32>,
 }
 
 /// A relation found by a sieving thread: u, v = g(x) with u^2 = v (mod n),
@@ -773,6 +776,7 @@ fn siqs_worker(shared: &SieveShared, done: &std::sync::atomic::AtomicBool, tx: s
     // Reused for every polynomial instead of being reallocated
     let mut sieve_arr: Vec<u8> = vec![0; 2 * range as usize + 1];
     let mut next_hit: Vec<[usize; 2]> = vec![[usize::MAX; 2]; small_end];
+    let range_mod = &shared.range_mod;
 
     let mut poly_num = 0;
     let mut g = Poly { coefficients: Vec::new(), a: BigInt::zero(), b: BigInt::zero() };
@@ -804,17 +808,23 @@ fn siqs_worker(shared: &SieveShared, done: &std::sync::atomic::AtomicBool, tx: s
         sieve_arr.fill(0);
         let len = sieve_arr.len();
 
+        // Index j in the array is x = j - range, so root r (x = r mod p) first
+        // appears at j = (r + range) mod p. Both terms are below p.
+        let first_hit = |i: usize, r: u32| {
+            let p = factor_base[i] as u32;
+            let j = r + range_mod[i];
+            (if j >= p { j - p } else { j }) as usize
+        };
+
         // Primes below SIEVE_BLOCK hit every block of the array many times.
         // Sieve them one cache-sized block at a time, so each block is loaded
         // into L1 once instead of once per prime, keeping each root's next
-        // position between blocks. Index j in the array is x = j - range.
+        // position between blocks.
         for i in first_sieved..small_end {
             next_hit[i] = if roots.root1[i] == NO_ROOT {
                 [usize::MAX; 2]
             } else {
-                let p = factor_base[i];
-                [(roots.root1[i] as i64 + range).rem_euclid(p) as usize,
-                 (roots.root2[i] as i64 + range).rem_euclid(p) as usize]
+                [first_hit(i, roots.root1[i]), first_hit(i, roots.root2[i])]
             };
         }
         for block_end in (SIEVE_BLOCK..len + SIEVE_BLOCK).step_by(SIEVE_BLOCK) {
@@ -834,16 +844,18 @@ fn siqs_worker(shared: &SieveShared, done: &std::sync::atomic::AtomicBool, tx: s
             }
         }
 
-        // Larger primes hit a block at most a couple of times: one pass each
+        // Larger primes hit a block at most a couple of times: one pass each.
+        // (A bucket sieve, filing these hits per block and applying them while
+        // the block is in L1, was 8% faster on one thread but 10-15% slower
+        // with four, from the extra memory traffic, so it is not used.)
         for i in small_end..factor_base.len() {
-            let p = factor_base[i];
             if roots.root1[i] == NO_ROOT {
                 continue;
             }
+            let p = factor_base[i] as usize;
             let logp = logs[i];
             for r in [roots.root1[i], roots.root2[i]] {
-                let start = (r as i64 + range).rem_euclid(p) as usize;
-                for j in (start..len).step_by(p as usize) {
+                for j in (first_hit(i, r)..len).step_by(p) {
                     let cell = &mut sieve_arr[j];
                     *cell = cell.saturating_add(logp);
                 }
@@ -920,7 +932,8 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64, lp_multiplier: u64
     let first_sieved = factor_base.partition_point(|&p| p <= 20);
     let small_end = factor_base.partition_point(|&p| (p as usize) < SIEVE_BLOCK).max(first_sieved);
 
-    let shared = SieveShared { n, factor_base, mod_squares, logs, limit, range, large_prime_bound, first_sieved, small_end };
+    let range_mod: Vec<u32> = factor_base.iter().map(|&p| (range % p) as u32).collect();
+    let shared = SieveShared { n, factor_base, mod_squares, logs, limit, range, large_prime_bound, first_sieved, small_end, range_mod };
 
     let mut smooth_numbers = Vec::new();
     let mut csr_matrix: Vec<BTreeSet<usize>> = Vec::new();
