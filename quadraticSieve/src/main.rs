@@ -1,5 +1,5 @@
 use num_bigint::{BigInt, ToBigInt};
-use num_traits::{One, Zero, ToPrimitive};
+use num_traits::{One, Zero, ToPrimitive, Signed};
 use num_prime::nt_funcs::is_prime;
 use num_integer::Integer;
 use std::collections::{BTreeSet, HashSet};
@@ -7,10 +7,8 @@ use std::fs::File;
 use std::io::{self, BufWriter, BufReader, Write, BufRead};
 use bitvec::prelude::*;
 use std::time::Instant;
-use std::arch::x86_64::*;
 use num_integer::Roots;
 use rand::Rng;
-use std::sync::Arc;
 
 fn integer_sqrt(n: &BigInt) -> BigInt {
     if *n <= BigInt::zero() {
@@ -79,7 +77,10 @@ fn generate_factor_base(n: &BigInt, num_primes: usize) -> Vec<i64> {
 
     while factor_base.len() < num_primes {
         if is_prime(&(candidate as u32), None).probably() {
-            if is_quadratic_residue(n, candidate) {
+            // A prime dividing n (here: dividing the multiplier k of kn)
+            // divides g(x) at one root instead of two, but still belongs in
+            // the factor base
+            if is_quadratic_residue(n, candidate) || mod_i64(n, candidate) == 0 {
                 factor_base.push(candidate);
             }
         }
@@ -89,12 +90,11 @@ fn generate_factor_base(n: &BigInt, num_primes: usize) -> Vec<i64> {
 }
 
 fn is_quadratic_residue(n: &BigInt, p: i64) -> bool {
-    let p_big = BigInt::from(p);
-    
-    let exp = (&p_big - BigInt::one()) / BigInt::from(2i64); // (p - 1) / 2
-
-    // Euler's Criterion: n^((p-1)/2) ≡ 1 (mod p)
-    n.modpow(&exp, &p_big) == BigInt::one()
+    // Euler's criterion: n^((p-1)/2) = 1 (mod p). Reduce n mod p first so the
+    // exponentiation runs on machine integers, not BigInts (the factor base
+    // and the multiplier choice call this tens of thousands of times).
+    let r = mod_i64(n, p);
+    r != 0 && mod_exp(r, (p - 1) / 2, p) == 1
 }
 
 fn is_b_smooth(num: &BigInt, factor_base: &[i64]) -> bool {
@@ -149,14 +149,39 @@ fn approximate_log(n: &BigInt) -> f64 {
     }
 }
 
-/// Compute n mod p (p fits in i64, so we can reduce n to a i64 as well)
-fn mod_i64(n: &num_bigint::BigInt, p: i64) -> i64 {
-    let p_big = p.to_bigint().unwrap();
-    // (n % p_big) is a BigInt. Convert it to u64 (or directly to i64 if safe).
-    // Since p fits into i64 and we are doing modulo p, the result must be < p and fits in i64.
-    let (_, mod_res) = (n % &p_big).to_u64_digits();
+/// Inverse of a mod p for 0 < a < p and gcd(a, p) = 1, by the extended
+/// Euclidean algorithm on u32 (cheaper than a^(p-2) mod p).
+fn inverse_mod_u32(a: u32, p: u32) -> u32 {
+    let (mut r0, mut r1) = (p as i64, a as i64);
+    let (mut t0, mut t1) = (0i64, 1i64);
+    while r1 != 0 {
+        let q = r0 / r1;
+        (r0, r1) = (r1, r0 - q * r1);
+        (t0, t1) = (t1, t0 - q * t1);
+    }
+    debug_assert_eq!(r0, 1, "{} has no inverse mod {}", a, p);
+    t0.rem_euclid(p as i64) as u32
+}
 
-    mod_res[0] as i64
+/// Compute n mod p in [0, p), also for negative n.
+///
+/// For p below 2^32 (every factor base prime) this runs over n's 32-bit
+/// digits with native u64 arithmetic, (r * 2^32 + digit) mod p, instead of a
+/// BigInt division that allocates; starting a new SIQS polynomial family
+/// does this a few times per factor base prime.
+fn mod_i64(n: &num_bigint::BigInt, p: i64) -> i64 {
+    if p > 0 && p <= u32::MAX as i64 {
+        let p = p as u64;
+        let mut r = 0u64;
+        for d in n.magnitude().iter_u32_digits().rev() {
+            r = ((r << 32) | d as u64) % p;
+        }
+        let r = r as i64;
+        return if n.is_negative() && r != 0 { p as i64 - r } else { r };
+    }
+    let p_big = p.to_bigint().unwrap();
+    // mod_floor gives a result in [0, p) even for negative n, and it fits in i64
+    n.mod_floor(&p_big).to_i64().unwrap()
 }
 
 /// Compute base^exp mod p for i64 with u64 intermediate to avoid overflow
@@ -390,143 +415,195 @@ fn extended_euclid(a: &BigInt, b: &BigInt) -> (BigInt, BigInt, BigInt) {
     (y - (b / a) * &x, x, gcd)
 }
 
-/// Function used to chose the size of factor base
-/// And range for the sieve based on number of the
-/// digits of the number to factor
-fn siqs_choose_parameters(d: usize) -> (usize, i64) {
-    match d {
-        0..=34 => (200, 65536),
-        35..=36 => (300, 65536),
-        37..=38 => (400, 65536),
-        39..=40 => (500, 65536),
-        41..=42 => (600, 65536),
-        43..=44 => (700, 65536),
-        45..=48 => (1000, 65536),
-        49..=52 => (1200, 65536),
-        53..=56 => (2000, 65536 * 3),
-        57..=60 => (4000, 65536 * 3),
-        61..=66 => (6000, 65536 * 3),
-        67..=74 => (10000, 65536 * 3),
-        75..=80 => (30000, 65536 * 3),
-        81..=88 => (50000, 65536 * 3),
-        89..=94 => (60000, 65536 * 9),
-        _ => (100000, 65536 * 9),
-    }
+/// Sieve parameters by size of n: (digits, factor base size, sieve half-width
+/// M, large prime multiplier). The factor base size is interpolated linearly
+/// between rows on the exact size of n (in fractional digits); M and the
+/// multiplier come from the row at or below n, since M should stay a multiple
+/// of 65536. "Digits" here is log10(n), so a 70-digit n is at about 69.5.
+/// The rows at 69, 74 and 79 were tuned by sweeps (bench/sweep.csv); the
+/// optimum is flat, e.g. 15k-20k primes are within 2% of each other at 70 digits.
+/// With block sieving, M = 4 * 65536 is slightly better than 3 * 65536 there.
+const SIQS_PARAMETERS: &[(f64, usize, i64, u64)] = &[
+    (30.0, 200, 65536, 64),
+    (35.0, 300, 65536, 64),
+    (37.0, 400, 65536, 64),
+    (39.0, 500, 65536, 64),
+    (41.0, 600, 65536, 64),
+    (43.0, 700, 65536, 64),
+    (45.0, 1000, 65536, 64),
+    (49.0, 1200, 65536, 64),
+    (53.0, 2000, 65536 * 3, 64),
+    (57.0, 4000, 65536 * 3, 64),
+    (61.0, 6000, 65536 * 3, 64),
+    (69.0, 15000, 65536 * 4, 64),
+    (74.0, 22000, 65536 * 4, 64),
+    (79.0, 40000, 65536 * 4, 64),
+    (88.0, 55000, 65536 * 4, 64),
+    (94.0, 60000, 65536 * 9, 64),
+    (100.0, 100000, 65536 * 9, 64),
+];
+
+/// Factor base size, sieve half-width M and large prime multiplier for n
+fn siqs_choose_parameters(n: &BigInt) -> (usize, i64, u64) {
+    let digits = n.bits() as f64 * std::f64::consts::LOG10_2;
+    let table = SIQS_PARAMETERS;
+    let i = table.iter().rposition(|row| row.0 <= digits).unwrap_or(0);
+    let (d0, fb0, m, lp) = table[i];
+    let fb = match table.get(i + 1) {
+        Some(&(d1, fb1, _, _)) if digits > d0 => {
+            let t = (digits - d0) / (d1 - d0);
+            (fb0 as f64 + t * (fb1 as f64 - fb0 as f64)).round() as usize
+        }
+        _ => fb0,
+    };
+    (fb, m, lp)
 }
 
 /// Check if number can be factored with primes from factor base
-/// If so, return the indices of the factors
-fn siqs_trial_division(mut n: BigInt, factor_base: &Vec<i64>) -> Option<(Vec<u8>, BTreeSet<usize>)> {
+/// If so, return the exponent vector and the indices of odd exponents.
+///
+/// The sign is treated as an extra "prime" -1 stored at index
+/// `factor_base.len()` (one past the last prime), so negative values of
+/// g(x) are valid relations instead of being discarded.
+///
+/// `n` must be g(x) for the current polynomial, x = j - range for array index
+/// j, and `roots` its sieve roots. A prime p divides g(x) exactly when
+/// x = root1 or root2 (mod p), that is when j mod p is the root's first
+/// position in the array, or when p divides a (then p | b^2 - n, so p
+/// divides every g(x)). Only those primes are divided out, so the BigInt work
+/// is proportional to the number of prime factors, not to the size of the
+/// factor base. j mod p uses `reciprocals` (see fastmod_u32), not a division.
+///
+/// Also returns the cofactor left after dividing out the factor base: 1 for a
+/// full relation, or a single large prime for a partial one. Cofactors above
+/// `large_prime_bound` are rejected. The bound is below p_max^2, so such a
+/// cofactor is always prime: any prime factor of g(x) up to p_max is in the
+/// factor base (n is a square mod it), so the cofactor has no factor below p_max.
+fn siqs_trial_division(mut n: BigInt, factor_base: &[i64], roots: &SieveRoots, j: u32, range_mod: &[u32], reciprocals: &[u64], large_prime_bound: u64) -> Option<(Exponents, BTreeSet<usize>, u64)> {
 
-    let mut factor_exponents: Vec<u8> = vec![0; factor_base.len()];
+    let sign_index = factor_base.len();
+    let mut factor_exponents: Exponents = Vec::new();
     let mut factor_indices: BTreeSet<usize> = BTreeSet::new();
 
-    for (i, &p) in factor_base.iter().enumerate() {
-        if &n % p == BigInt::zero() {
-            let mut exp = 0u8;
-            while &n % p == BigInt::zero() {
-                n = n / p;
-                exp += 1;
-            }
-            factor_exponents[i] = exp;
+    // The sign has the largest index, so it goes last to keep the list sorted
+    let negative = n.is_negative();
+    if negative {
+        n = -n;
+        factor_indices.insert(sign_index);
+    }
+    let finish = |mut exponents: Exponents| {
+        if negative {
+            exponents.push((sign_index as u32, 1));
+        }
+        exponents
+    };
 
-            if exp % 2 != 0 {
-                factor_indices.insert(i);
-            }
+    for (i, &p) in factor_base.iter().enumerate() {
+        let r1 = roots.root1[i];
+        let divides = if r1 == NO_ROOT {
+            true
+        } else {
+            let pu = p as u32;
+            let j_mod_p = if j < pu { j } else { fastmod_u32(j, reciprocals[i], pu) };
+            // Position of root r in the array, mod p: (r + range) mod p
+            let position = |r: u32| { let s = r + range_mod[i]; if s >= pu { s - pu } else { s } };
+            j_mod_p == position(r1) || j_mod_p == position(roots.root2[i])
+        };
+        if !divides {
+            continue;
         }
 
-        if n == BigInt::one() {
-            return Some((factor_exponents, factor_indices));
+        let p_big = BigInt::from(p);
+        let mut exp = 0u8;
+        loop {
+            let (quotient, remainder) = n.div_rem(&p_big);
+            if !remainder.is_zero() {
+                break;
+            }
+            n = quotient;
+            exp += 1;
+        }
+        debug_assert!(exp > 0, "root test said {} divides g(x) at index {}", p, j);
+        factor_exponents.push((i as u32, exp));
+        if exp % 2 != 0 {
+            factor_indices.insert(i);
+        }
+
+        if n.is_one() {
+            return Some((finish(factor_exponents), factor_indices, 1));
         }
     }
 
-    None
-}
-
-/// Modified trial division that can be called in parallel
-fn siqs_trial_division_parallel(n: BigInt, factor_base: &Arc<Vec<i64>>) -> Option<(Vec<u8>, BTreeSet<usize>)> {
-    // We need a mutable copy of n for the division operations
-    let mut remaining = n;
-    let mut factor_exponents: Vec<u8> = vec![0; factor_base.len()];
-    let mut factor_indices: BTreeSet<usize> = BTreeSet::new();
-    
-    for (i, &p) in factor_base.iter().enumerate() {
-        if &remaining % p == BigInt::zero() {
-            let mut exp = 0u8;
-            while &remaining % p == BigInt::zero() {
-                remaining = remaining / p;
-                exp += 1;
-            }
-            factor_exponents[i] = exp;
-            if exp % 2 != 0 {
-                factor_indices.insert(i);
-            }
-        }
-        
-        if remaining == BigInt::one() {
-            return Some((factor_exponents, factor_indices));
-        }
+    match n.to_u64() {
+        Some(cofactor) if cofactor <= large_prime_bound => Some((finish(factor_exponents), factor_indices, cofactor)),
+        _ => None,
     }
-    
-    None
 }
 
 /// Computing the first polynomial for the
 /// Self-Initialising Quadratic Sieve
-fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec<Vec<i64>>) -> (Poly, Poly, Vec<BigInt>, Vec<(BigInt, BigInt, BigInt)>) {
+fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec<Vec<i64>>) -> (Poly, Poly, Vec<BigInt>, SieveRoots) {
 
-    let mut p_min_i = -1;
-    let mut p_max_i = -1;
+    // Index range [p_min_i, p_max_i] of factor base primes that a is built
+    // from: ideally primes in [400, 4000]. Index 0 (p = 2) is never used.
+    // Small factor bases may have no prime above 4000, so fall back to the
+    // end of the factor base and make sure the range has at least ~20 primes
+    // to choose from.
+    let last = factor_base.len() - 1;
+    let p_max_i = factor_base.iter().rposition(|&p| p <= 4000).unwrap_or(last).max(1);
+    let p_min_i = factor_base.iter().position(|&p| p >= 400).unwrap_or(1)
+        .min(p_max_i.saturating_sub(20))
+        .max(1);
 
-    for (i, &p) in factor_base.iter().enumerate() {
-        if p_min_i == -1 && p >= 400 {
-            p_min_i = i as i64;
-        }
-        if p_max_i == -1 && p > 4000 {
-            p_max_i = (i - 1) as i64;
-            break;
-        }
-    }
+    // a should be close to sqrt(2n) / M, so that |g(x)/a| is as small as possible
+    let target = (BigInt::from(2) * n).sqrt() / m;
+    let ln_target = approximate_log(&target);
+    let p_max = factor_base[p_max_i] as f64;
 
-    let big_2 = BigInt::from(2);
-    // target values for coefficient a
-    let target = (big_2 * n).sqrt() / m;
-    let target1 = &target / ((factor_base[p_min_i as usize] + factor_base[p_max_i as usize]) / 2).sqrt();
-
-    // looking for product of some primes from factor base
-    // so that a is close to target
-    let mut best_q: Vec<i64> = Vec::new();
-    let mut best_a = BigInt::zero();
-    let mut best_ratio = BigInt::from(-1);
-
+    // Try a few random products and keep the one closest to target
+    let mut best: Option<(f64, BigInt, Vec<usize>)> = None;
     let mut rng = rand::thread_rng();
     for _ in 0..30 {
         let mut a = BigInt::one();
-        let mut q: Vec<i64> = Vec::new();
+        let mut q: Vec<usize> = Vec::new();
 
-        while a < target1 {
-            let mut p_i = 0;
-            while p_i == 0 || q.contains(&p_i) {
-                p_i = rng.gen_range(p_min_i..=p_max_i);
+        // Random primes from the range while there is room for at least one
+        // more of them below target
+        while approximate_log(&a) + p_max.ln() < ln_target && q.len() < p_max_i - p_min_i {
+            let p_i = rng.gen_range(p_min_i..=p_max_i);
+            if !q.contains(&p_i) {
+                a *= factor_base[p_i];
+                q.push(p_i);
             }
-            let p = factor_base[p_i as usize];
-            a *= p;
-            q.push(p_i);
         }
 
-        let ratio: BigInt = (&a * 100) / &target;
+        // Finish with the unused prime closest to target / a, which brings a
+        // within a prime gap of target instead of up to a factor of p_max away
+        let ideal = (ln_target - approximate_log(&a)).exp();
+        if ideal >= 3.0 {
+            // The factor base is sorted: find where ideal would go, then take
+            // the nearest unused prime below or above it
+            let at = 1 + factor_base[1..=last].partition_point(|&p| (p as f64) < ideal);
+            let below = (1..at).rev().find(|i| !q.contains(i));
+            let above = (at..=last).find(|i| !q.contains(i));
+            let distance = |i: usize| (factor_base[i] as f64 / ideal).ln().abs();
+            let pick = match (below, above) {
+                (Some(b), Some(a)) => Some(if distance(b) <= distance(a) { b } else { a }),
+                (b, a) => b.or(a),
+            };
+            if let Some(p_i) = pick {
+                a *= factor_base[p_i];
+                q.push(p_i);
+            }
+        }
 
-        if best_ratio == BigInt::from(-1) || (ratio >= BigInt::from(90) && ratio < best_ratio) || best_ratio < BigInt::from(90) && ratio > best_ratio {
-            best_q = q.clone();
-            best_a = a.clone();
-            best_ratio = ratio.clone();
+        let distance = (approximate_log(&a) - ln_target).abs();
+        if best.as_ref().map_or(true, |(d, _, _)| distance < *d) {
+            best = Some((distance, a, q));
         }
     }
 
-    let a = best_a.clone();
-    let q = best_q.clone();
-    // let a = BigInt::from_str("17370317933249803").expect("Invalid input number");
-    // let q = vec![72, 226, 143, 246, 93];
+    let (_, a, q) = best.unwrap();
 
     let mut b_arr: Vec<BigInt> = Vec::new();
     for i in 0..q.len() {
@@ -542,413 +619,513 @@ fn siqs_first_poly(n: &BigInt, m: i64, factor_base: &Vec<i64>, mod_squares: &Vec
         b_arr.push(&a / q_l * taq);
     }
 
-    let mut b = b_arr.iter().sum::<BigInt>() % &a;
-    let b_orig = b.clone();
-    if 2 * &b > a {
-        b = &a - b;
+    // b = B_1 + ... + B_s satisfies b^2 = n (mod a). It is deliberately not
+    // reduced mod a: the later polynomials are b + 2(+-B_v), and keeping b as
+    // that exact sum is what lets the sieve roots be updated by a single
+    // addition mod p (see siqs_next_poly). |b| <= s*a/2, so this only moves
+    // the centre of the polynomial by at most s/2 sieve positions.
+    let b: BigInt = b_arr.iter().sum();
+    debug_assert!(((&b * &b) - n) % &a == BigInt::zero());
+
+    // Per-prime data that stays fixed for all polynomials with this a:
+    //   root1, root2: x = a^-1 (+-t - b) mod p, where t^2 = n (mod p)
+    //   bainv[j]:     2 * B_j * a^-1 mod p
+    let s = b_arr.len();
+    let mut roots = SieveRoots {
+        root1: vec![NO_ROOT; factor_base.len()],
+        root2: vec![NO_ROOT; factor_base.len()],
+        bainv: vec![vec![0; factor_base.len()]; s],
+    };
+    for (k, &p) in factor_base.iter().enumerate() {
+        let a_mod_p = mod_i64(&a, p);
+        if a_mod_p == 0 {
+            // p divides a: not sieved with this polynomial family
+            continue;
+        }
+        let ainv = inverse_mod_u32(a_mod_p as u32, p as u32) as u64;
+        let t = *mod_squares[k].last().unwrap();
+        let b_mod_p = mod_i64(&b, p);
+        let pu = p as u64;
+        roots.root1[k] = (((t - b_mod_p).rem_euclid(p) as u64 * ainv) % pu) as u32;
+        roots.root2[k] = (((-t - b_mod_p).rem_euclid(p) as u64 * ainv) % pu) as u32;
+        for j in 0..s {
+            let two_bj = (2 * mod_i64(&b_arr[j], p) % p) as u64;
+            roots.bainv[j][k] = ((two_bj * ainv) % pu) as u32;
+        }
     }
 
-    assert!(BigInt::zero() < b);
-    assert!(2 * &b <= a);
-    assert!(((&b * &b) - n) % &a == BigInt::zero());
+    let (g, h) = siqs_make_polys(n, &a, &b);
+    (g, h, b_arr, roots)
+}
 
+/// Exponents of a relation's factorisation, as (factor base index, exponent)
+/// pairs sorted by index, nonzero exponents only. The sign is index
+/// factor_base.len(). A relation has only ~20 of them, so this is far smaller
+/// than one byte per factor base prime (30 KB per relation at 75 digits).
+type Exponents = Vec<(u32, u8)>;
+
+/// Sum of two sorted sparse exponent lists (the product of the two values)
+fn add_exponents(a: &Exponents, b: &Exponents) -> Exponents {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        if j == b.len() || (i < a.len() && a[i].0 < b[j].0) {
+            out.push(a[i]);
+            i += 1;
+        } else if i == a.len() || b[j].0 < a[i].0 {
+            out.push(b[j]);
+            j += 1;
+        } else {
+            out.push((a[i].0, a[i].1 + b[j].1));
+            i += 1;
+            j += 1;
+        }
+    }
+    out
+}
+
+/// a mod d for 32-bit a and d >= 2, given m = u64::MAX / d + 1: two
+/// multiplications instead of a division (Lemire, Kaser and Kurz, "Faster
+/// remainder by direct computation", 2019; exact for all 32-bit a and d).
+#[inline]
+fn fastmod_u32(a: u32, m: u64, d: u32) -> u32 {
+    let low = m.wrapping_mul(a as u64);
+    ((low as u128 * d as u128) >> 64) as u32
+}
+
+/// Marks a factor base prime that divides a, and is therefore not sieved
+const NO_ROOT: u32 = u32::MAX;
+
+/// Block size for sieving small primes: the L1 data cache size
+const SIEVE_BLOCK: usize = 32 * 1024;
+
+/// Where the sieving time goes, summed over all polynomials
+#[derive(Default)]
+struct SieveProfile {
+    polys: u64,
+    candidates: u64,
+    poly_time: std::time::Duration,
+    /// Part of poly_time spent starting a new a (siqs_first_poly)
+    first_poly_time: std::time::Duration,
+    sieve_time: std::time::Duration,
+    scan_time: std::time::Duration,
+    check_time: std::time::Duration,
+}
+
+/// Adds the time until it is dropped to a duration (also on `continue`)
+struct AddElapsed<'a>(&'a mut std::time::Duration, Instant);
+
+impl Drop for AddElapsed<'_> {
+    fn drop(&mut self) {
+        *self.0 += self.1.elapsed();
+    }
+}
+
+/// Sieve roots for the current polynomial, plus the per-a table used to move
+/// them to the next polynomial (Contini's "Bainv" array).
+struct SieveRoots {
+    root1: Vec<u32>,
+    root2: Vec<u32>,
+    bainv: Vec<Vec<u32>>,
+}
+
+/// g(x) = (ax + b)^2 - n and h(x) = ax + b, so that h(x)^2 = g(x) (mod n)
+fn siqs_make_polys(n: &BigInt, a: &BigInt, b: &BigInt) -> (Poly, Poly) {
     let g = Poly {
-        coefficients: vec![&b * &b - n, (BigInt::from(2) * &a * &b).into(), (&a * &a).into()],
+        coefficients: vec![b * b - n, 2 * a * b, a * a],
         a: a.clone(),
-        b: b_orig.into()
+        b: b.clone()
     };
     let h = Poly {
         coefficients: vec![b.clone(), a.clone()],
         a: BigInt::zero(),
         b: BigInt::zero()
     };
-
-    let mut inv = Vec::new();
-    for (i, &p) in factor_base.iter().enumerate() {
-        if &a % p != BigInt::zero() {
-            let big_p = BigInt::from(p);
-            let inverse = BigInt::from(inv_mod(&a, &big_p));
-            let mod_square = &mod_squares[i];
-            inv.push((
-                inverse.clone(),
-                (&inverse * (mod_square[mod_square.len() - 1] - &b)).mod_floor(&big_p),
-                (&inverse * (-mod_square[mod_square.len() - 1] - &b)).mod_floor(&big_p)
-            ))
-        } else {
-            inv.push((BigInt::from(-1), BigInt::from(-1), BigInt::from(-1)));
-        }
-    }
-
-    (g, h, b_arr, inv)
+    (g, h)
 }
 
-/// Compute the (i + 1)-th polynomial for the SIQS
+/// Compute the (i + 1)-th polynomial for the SIQS.
+///
+/// Moving from b to b' = b + 2*z*B_v (z = +-1) shifts every sieve root by
+/// -z * 2*B_v*a^-1 mod p, which is precomputed in roots.bainv, so switching
+/// polynomials costs one addition mod p per root instead of BigInt arithmetic.
 fn siqs_next_poly(
     n: &BigInt,
-    factor_base: &Vec<i64>,
+    primes: &[u32],
     i: i32,
     g: Poly,
     b_arr: &Vec<BigInt>,
-    mod_squares: &Vec<Vec<i64>>,
-    inv_arr: &mut Vec<(BigInt, BigInt, BigInt)>)
+    roots: &mut SieveRoots)
     ->
-    (Poly, Poly, Vec<(BigInt, BigInt, BigInt)>) {
-    
-    // lowest_set_bit finds the position of the least significant 1 in i's binary form
-    let v = i.trailing_zeros() as usize + 1; // trailing_zeros returns 0-based position
+    (Poly, Poly) {
 
-    let power_of_two = BigInt::from(1u64) << v; // 2^v
-    let i_big = BigInt::from(i);
-    let quotient = (&i_big + &power_of_two - BigInt::one()) / &power_of_two; // ceil(i / 2^v)
-    let z = if quotient.mod_floor(&BigInt::from(2u64)) == BigInt::one() {
-        BigInt::from(-1i64)
-    } else {
-        BigInt::one()
-    };
+    // v is the position of the lowest set bit of i, counting from 1
+    let v = i.trailing_zeros() as usize + 1;
+    // z = (-1)^ceil(i / 2^v)
+    let ceil_div = (i + (1 << v) - 1) >> v;
+    let z_positive = ceil_div % 2 == 0;
 
-    // Step 3: Calculate b = (g.b_orig + 2 * z * B[v - 1]) % g.a
-    let two = BigInt::from(2u64);
-    let b_new = (&g.b + &two * &z * &b_arr[v - 1]).mod_floor(&g.a);
+    let two_bv = 2 * &b_arr[v - 1];
+    let b = if z_positive { &g.b + two_bv } else { &g.b - two_bv };
+    debug_assert!(((&b * &b) - n) % &g.a == BigInt::zero(), "b^2 - n must be divisible by a");
 
-    // Step 4: Set a = g.a
-    let a = g.a.clone();
+    let SieveRoots { root1, root2, bainv } = roots;
+    update_roots(root1, root2, &bainv[v - 1], primes, z_positive);
 
-    // Step 5: Adjust b if 2 * b > a
-    let mut b = b_new.clone();
-    if &two * &b > a {
-        b = &a - &b;
-    }
+    siqs_make_polys(n, &g.a, &b)
+}
 
-    // Step 6: Verify (b^2 - n) % a == 0
-    let b_squared = &b * &b;
-    let check = (&b_squared - n) % &a;
-    assert!(check.is_zero(), "b^2 - n must be divisible by a");
+/// Use AVX2 for the root updates when the CPU has it (cleared by --no-simd)
+static USE_SIMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-    let g = Poly {
-        coefficients: vec![b_squared - n, 2 * &a * &b, &a * &a],
-        a: a.clone(),
-        b: b_new
-    };
-    let h = Poly {
-        coefficients: vec![b.clone(), a.clone()],
-        a: BigInt::zero(),
-        b: BigInt::zero()
-    };
-
-    for (i, &p) in factor_base.iter().enumerate() {
-        if &a % p != BigInt::zero() {
-            let big_p = BigInt::from(p);
-            let mod_square = &mod_squares[i];
-            inv_arr[i].1 = (&inv_arr[i].0 * (mod_square[mod_square.len() - 1] - &b)).mod_floor(&big_p);
-            inv_arr[i].2 = (&inv_arr[i].0 * (-mod_square[mod_square.len() - 1] - &b)).mod_floor(&big_p);
-        } else {
-            inv_arr.push((BigInt::from(-1), BigInt::from(-1), BigInt::from(-1)));
+/// Moves every sieve root by -d (z_positive: b grew) or +d mod p, leaving
+/// NO_ROOT entries alone. Uses the AVX2 build of the same code when the CPU
+/// supports it, decided at run time, so the binary still runs on CPUs (or
+/// architectures) without AVX2.
+fn update_roots(root1: &mut [u32], root2: &mut [u32], delta: &[u32], primes: &[u32], z_positive: bool) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if USE_SIMD.load(std::sync::atomic::Ordering::Relaxed) && std::is_x86_feature_detected!("avx2") {
+            // Safe: the CPU supports AVX2, checked just above
+            unsafe { update_roots_avx2(root1, root2, delta, primes, z_positive) };
+            return;
         }
     }
+    update_roots_kernel(root1, root2, delta, primes, z_positive);
+}
 
-    (g, h, inv_arr.to_vec())
+/// The kernel compiled with AVX2 enabled; the compiler vectorises it to
+/// eight roots per instruction. Only call it on a CPU with AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn update_roots_avx2(root1: &mut [u32], root2: &mut [u32], delta: &[u32], primes: &[u32], z_positive: bool) {
+    update_roots_kernel(root1, root2, delta, primes, z_positive);
+}
+
+/// Branchless root update, written so the compiler can vectorise it.
+/// Moving by +d is the same as moving by -(p - d), so both directions
+/// compute t = r - e with e in 1..=p, then add p back when t went negative
+/// (all values are below 2^31, so the sign bit is a borrow flag).
+#[inline(always)]
+fn update_roots_kernel(root1: &mut [u32], root2: &mut [u32], delta: &[u32], primes: &[u32], z_positive: bool) {
+    #[inline(always)]
+    fn step(r: u32, e: u32, p: u32) -> u32 {
+        let t = r.wrapping_sub(e) as i32;
+        let moved = t.wrapping_add((t >> 31) & p as i32) as u32;
+        if r == NO_ROOT { r } else { moved }
+    }
+    let len = primes.len();
+    let (root1, root2, delta) = (&mut root1[..len], &mut root2[..len], &delta[..len]);
+    if z_positive {
+        for k in 0..len {
+            let (d, p) = (delta[k], primes[k]);
+            root1[k] = step(root1[k], d, p);
+            root2[k] = step(root2[k], d, p);
+        }
+    } else {
+        for k in 0..len {
+            let p = primes[k];
+            let e = p - delta[k];
+            root1[k] = step(root1[k], e, p);
+            root2[k] = step(root2[k], e, p);
+        }
+    }
+}
+
+/// Read-only data shared by all sieving threads
+struct SieveShared<'a> {
+    n: &'a BigInt,
+    factor_base: &'a Vec<i64>,
+    mod_squares: Vec<Vec<i64>>,
+    /// Rounded log2 of each factor base prime
+    logs: Vec<u8>,
+    /// Sieve value at which a position becomes a candidate
+    limit: u8,
+    range: i64,
+    large_prime_bound: u64,
+    /// Factor base indices first_sieved..small_end are block sieved
+    first_sieved: usize,
+    small_end: usize,
+    /// range mod p for each prime, so a root's first position in the array
+    /// is found without a division
+    range_mod: Vec<u32>,
+    /// u64::MAX / p + 1 for each prime, for fastmod_u32
+    reciprocals: Vec<u64>,
+    /// The factor base as u32, for the root updates
+    primes: Vec<u32>,
+}
+
+/// A relation found by a sieving thread: u, v = g(x) with u^2 = v (mod n),
+/// v's exponents and odd-exponent indices, and its large prime (1 if none)
+type FoundRelation = (BigInt, BigInt, Exponents, BTreeSet<usize>, u64);
+
+/// One sieving thread. Works through its own polynomial families (each
+/// thread picks its own random a) and sends every relation it finds, full or
+/// partial, to the collecting thread. Stops when `done` is set or the
+/// receiver is gone.
+fn siqs_worker(shared: &SieveShared, done: &std::sync::atomic::AtomicBool, tx: std::sync::mpsc::Sender<FoundRelation>) -> SieveProfile {
+    use std::sync::atomic::Ordering;
+    let SieveShared { n, factor_base, range, limit, first_sieved, small_end, .. } = *shared;
+    let logs = &shared.logs;
+
+    // Reused for every polynomial instead of being reallocated
+    let mut sieve_arr: Vec<u8> = vec![0; 2 * range as usize + 1];
+    let mut next_hit: Vec<[usize; 2]> = vec![[usize::MAX; 2]; small_end];
+    let range_mod = &shared.range_mod;
+
+    let mut poly_num = 0;
+    let mut g = Poly { coefficients: Vec::new(), a: BigInt::zero(), b: BigInt::zero() };
+    let mut h = Poly { coefficients: Vec::new(), a: BigInt::zero(), b: BigInt::zero() };
+    let mut b_arr = Vec::new();
+    let mut roots = SieveRoots { root1: Vec::new(), root2: Vec::new(), bainv: Vec::new() };
+    let mut profile = SieveProfile::default();
+
+    'polys: while !done.load(Ordering::Relaxed) {
+        let t = Instant::now();
+        if poly_num == 0 {
+            (g, h, b_arr, roots) = siqs_first_poly(n, range, factor_base, &shared.mod_squares);
+            profile.first_poly_time += t.elapsed();
+        } else {
+            (g, h) = siqs_next_poly(n, &shared.primes, poly_num, g, &b_arr, &mut roots);
+        }
+        poly_num += 1;
+
+        // An a with s primes gives 2^(s-1) distinct polynomials: the first one
+        // plus siqs_next_poly for i = 1 .. 2^(s-1) - 1. Going one further
+        // flips the sign of B_s, which mirrors an earlier polynomial (b -> -b)
+        // and only repeats its relations.
+        if poly_num >= 2i32.pow(b_arr.len() as u32 - 1) {
+            poly_num = 0;
+        }
+        profile.polys += 1;
+        profile.poly_time += t.elapsed();
+
+        let t = Instant::now();
+        sieve_arr.fill(0);
+        let len = sieve_arr.len();
+
+        // Index j in the array is x = j - range, so root r (x = r mod p) first
+        // appears at j = (r + range) mod p. Both terms are below p.
+        let first_hit = |i: usize, r: u32| {
+            let p = factor_base[i] as u32;
+            let j = r + range_mod[i];
+            (if j >= p { j - p } else { j }) as usize
+        };
+
+        // Primes below SIEVE_BLOCK hit every block of the array many times.
+        // Sieve them one cache-sized block at a time, so each block is loaded
+        // into L1 once instead of once per prime, keeping each root's next
+        // position between blocks.
+        for i in first_sieved..small_end {
+            next_hit[i] = if roots.root1[i] == NO_ROOT {
+                [usize::MAX; 2]
+            } else {
+                // A prime dividing the multiplier has a single root (t = 0)
+                let second = if roots.root2[i] == roots.root1[i] { usize::MAX } else { first_hit(i, roots.root2[i]) };
+                [first_hit(i, roots.root1[i]), second]
+            };
+        }
+        for block_end in (SIEVE_BLOCK..len + SIEVE_BLOCK).step_by(SIEVE_BLOCK) {
+            let block_end = block_end.min(len);
+            for i in first_sieved..small_end {
+                let p = factor_base[i] as usize;
+                let logp = logs[i];
+                for k in 0..2 {
+                    let mut j = next_hit[i][k];
+                    while j < block_end {
+                        let cell = &mut sieve_arr[j];
+                        *cell = cell.saturating_add(logp);
+                        j += p;
+                    }
+                    next_hit[i][k] = j;
+                }
+            }
+        }
+
+        // Larger primes hit a block at most a couple of times: one pass each.
+        // (A bucket sieve, filing these hits per block and applying them while
+        // the block is in L1, was 8% faster on one thread but 10-15% slower
+        // with four, from the extra memory traffic, so it is not used.)
+        for i in small_end..factor_base.len() {
+            if roots.root1[i] == NO_ROOT {
+                continue;
+            }
+            let p = factor_base[i] as usize;
+            let logp = logs[i];
+            for r in [roots.root1[i], roots.root2[i]] {
+                for j in (first_hit(i, r)..len).step_by(p) {
+                    let cell = &mut sieve_arr[j];
+                    *cell = cell.saturating_add(logp);
+                }
+            }
+        }
+        profile.sieve_time += t.elapsed();
+
+        let t_scan = Instant::now();
+        // Candidates are rare, so test 64 cells at a time with a maximum (which
+        // the compiler vectorises) and only look inside blocks that have one
+        for (block, cells) in sieve_arr.chunks(64).enumerate() {
+            if cells.iter().fold(0u8, |m, &v| m.max(v)) < limit {
+                continue;
+            }
+            for (k, &val) in cells.iter().enumerate() {
+                if val < limit {
+                    continue;
+                }
+                profile.candidates += 1;
+                let _timer = AddElapsed(&mut profile.check_time, Instant::now());
+                let j = block * 64 + k;
+                let x = j as i64 - range;
+                let gx = eval_poly(&g.coefficients, x);
+                if let Some((exponents, indices, cofactor)) = siqs_trial_division(gx.clone(), factor_base, &roots, j as u32, range_mod, &shared.reciprocals, shared.large_prime_bound) {
+                    let u = eval_poly(&h.coefficients, x);
+                    // v = g(x) may be negative, so compare canonical residues
+                    assert!((&u * &u).mod_floor(n) == gx.mod_floor(n));
+                    if tx.send((u, gx, exponents, indices, cofactor)).is_err() {
+                        break 'polys;
+                    }
+                }
+            }
+        }
+        profile.scan_time += t_scan.elapsed();
+    }
+    profile
 }
 
 /// Main sieving function for SIQS
-fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, BigInt, Vec<u8>)>, Vec<BTreeSet<usize>>) {
+/// `lp_multiplier`: large primes up to this multiple of the largest factor
+/// base prime are kept in partial relations; 1 turns that off.
+/// `threads` sieving threads run independent polynomial families; this
+/// thread collects their relations, combines partials and stops them.
+/// `slack`: how many bits below log2(M sqrt(n)) a sieve value may be and
+/// still be checked (default: 27 + log2(lp_multiplier); tuned at 70-75 digits).
+fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64, lp_multiplier: u64, threads: usize, slack: Option<u64>) -> (Vec<(BigInt, BigInt, Exponents)>, Vec<BTreeSet<usize>>) {
+    let setup_start = Instant::now();
 
     let mut expected_relations = factor_base.len() + 100;
     while expected_relations % 256 != 0 {
         expected_relations += 1;
     }
 
-    let mut mod_squares: Vec<Vec<i64>> = Vec::new();
-    for &p in factor_base.iter() {
-        let solutions = modular_sqrt(n, p);
-        mod_squares.push(solutions);
-    }
+    let mod_squares: Vec<Vec<i64>> = factor_base.iter().map(|&p| modular_sqrt(n, p)).collect();
 
-    let mut logs = vec![0; factor_base.len()];
-    for (i, &p) in factor_base.iter().enumerate() {
-        logs[i] = (p as f64).log2().round() as i64;
-    }
+    // The sieve array holds sums of rounded log2(p), not the values g(x)
+    // themselves. Those sums are bounded by about log2(M * sqrt(n)), roughly
+    // 150 for an 80-digit n, so a u8 is enough (saturating on overflow).
+    let logs: Vec<u8> = factor_base.iter().map(|&p| (p as f64).log2().round() as u8).collect();
 
-    let mut relations_count = 0;
-    let mut poly_num = 0;
-    let mut g = Poly {
-        coefficients: Vec::new(),
-        a: BigInt::from(0),
-        b: BigInt::from(0)
-    };
-    let mut h = Poly {
-        coefficients: Vec::new(),
-        a: BigInt::from(0),
-        b: BigInt::from(0)
-    };
-    let mut b_arr = Vec::new();
-    let mut inv_arr = Vec::new();
+    // Large prime variation: also keep relations that are smooth apart from one
+    // prime L <= large_prime_bound ("partials"). Two partials with the same L
+    // multiply to a full relation, since L^2 is a square.
+    let p_max = *factor_base.last().unwrap() as u64;
+    let large_prime_bound = (p_max * lp_multiplier).min(p_max * p_max - 1);
+
+    // A position is a candidate when its log sum reaches this threshold.
+    // It depends only on n and the interval, so compute it once. The slack
+    // covers the unsieved small primes and rounding, plus room for a large
+    // prime.
+    let slack = slack.unwrap_or(27 + (lp_multiplier as f64).log2().round() as u64);
+    let limit: u8 = ((range * n.sqrt()).bits() - 1 - slack).min(u8::MAX as u64) as u8;
+
+    // Primes up to 20 are not sieved (they contribute little and cost the
+    // most). Factor base indices first_sieved..small_end are below
+    // SIEVE_BLOCK and are block sieved.
+    let first_sieved = factor_base.partition_point(|&p| p <= 20);
+    let small_end = factor_base.partition_point(|&p| (p as usize) < SIEVE_BLOCK).max(first_sieved);
+
+    let range_mod: Vec<u32> = factor_base.iter().map(|&p| (range % p) as u32).collect();
+    let reciprocals: Vec<u64> = factor_base.iter().map(|&p| u64::MAX / p as u64 + 1).collect();
+    let primes: Vec<u32> = factor_base.iter().map(|&p| p as u32).collect();
+    let shared = SieveShared { n, factor_base, mod_squares, logs, limit, range, large_prime_bound, first_sieved, small_end, range_mod, reciprocals, primes };
 
     let mut smooth_numbers = Vec::new();
     let mut csr_matrix: Vec<BTreeSet<usize>> = Vec::new();
+    let mut seen_v: HashSet<BigInt> = HashSet::new();
+    // First partial relation seen for each large prime
+    let mut partials: std::collections::HashMap<u64, (BigInt, BigInt, Exponents)> = std::collections::HashMap::new();
+    let (mut full_count, mut combined_count) = (0, 0);
+    let mut profile = SieveProfile::default();
+    println!("Sieve profile: setup {:?}", setup_start.elapsed());
+    let loop_start = Instant::now();
 
-    while relations_count < expected_relations {
-        if poly_num == 0 {
-            (g, h, b_arr, inv_arr) = siqs_first_poly(n, range, factor_base, &mod_squares);
-        } else {
-            (g, h, inv_arr) = siqs_next_poly(n, factor_base, poly_num, g, &b_arr, &mod_squares, &mut inv_arr);
-        }
-        poly_num += 1;
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel::<FoundRelation>();
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                let tx = tx.clone();
+                let (shared, done) = (&shared, &done);
+                scope.spawn(move || siqs_worker(shared, done, tx))
+            })
+            .collect();
+        drop(tx);
 
-        if poly_num > 2i32.pow(b_arr.len() as u32 - 1) {
-            poly_num = 0;
-        }
-
-        let mut sieve_arr: Vec<BigInt> = vec![BigInt::zero(); 2 * range as usize + 1];
-        for (i, &p) in factor_base.iter().enumerate() {
-            if inv_arr[i].1 == BigInt::from(-1) || p <= 20 {
+        for (u, v, exponents, indices, cofactor) in rx.iter() {
+            // The same relation can come up again if an a is reused (also by
+            // two threads); a duplicate only produces a trivial dependency
+            if !seen_v.insert(v.clone()) {
                 continue;
             }
 
-            let inv_sol_1 = &inv_arr[i].1.to_i64().unwrap();
-            let i_start_1 = -((range + inv_sol_1) / p);
-            let a_start_1 = inv_sol_1 + &i_start_1 * p;
-            let start_1 = &a_start_1 + &range;
-            let end = 2 * &range + 1;
-
-            for j in (start_1..end).step_by(p as usize) {
-                sieve_arr[j as usize] += logs[i];
-            }
-
-            let inv_sol_2 = &inv_arr[i].2.to_i64().unwrap();
-            let i_start_2 = -((range + inv_sol_2) / p);
-            let a_start_2 = inv_sol_2 + i_start_2 * p;
-            let start_2 = a_start_2 + range;
-
-            for j in (start_2..end).step_by(p as usize) {
-                sieve_arr[j as usize] += logs[i];
-            }
-        }
-
-        let sqrt_n = n.sqrt();
-        let limit = (range * sqrt_n).bits() - 1 - 25;
-
-        for (i, val) in sieve_arr.iter().enumerate() {
-            if val >= &BigInt::from(limit) {
-                let x = i as i64 - range;
-                let gx = eval_poly(&g.coefficients, x);
-
-                // println!("passed the threshold");
-                // println!("val = {}", val);
-                // println!("threshold = {:?}", limit);
-
-                if let Some((factor_exponents, factor_indices)) = siqs_trial_division(gx.clone(), factor_base) {
-                    let u = eval_poly(&h.coefficients, x);
-                    // println!("gx = {}", gx);
-                    let v = gx;
-                    assert!((&u * &u) % n == &v % n);
-
-                    println!("Smooth relations {}", smooth_numbers.len());
-                    // println!("CSR row {:?}", factor_indices);
-                    // println!("Matrix row {:?}", factor_exponents);
-
-                    smooth_numbers.push((u, v, factor_exponents));
-                    csr_matrix.push(factor_indices);
-                    relations_count += 1;
-                    if smooth_numbers.len() >= expected_relations {
-                        return (smooth_numbers, csr_matrix);
+            let (u, v, exponents, indices) = if cofactor == 1 {
+                full_count += 1;
+                (u, v, exponents, indices)
+            } else {
+                match partials.entry(cofactor) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert((u, v, exponents));
+                        continue;
+                    }
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        // u1^2 = s1 L and u2^2 = s2 L (mod n), so
+                        // (u1 u2 / L)^2 = s1 s2 (mod n), which is smooth
+                        let (u1, v1, e1) = e.get();
+                        let l = BigInt::from(cofactor);
+                        let u = (u1 * &u * inv_mod(&l, n)).mod_floor(n);
+                        let v = (v1 / &l) * (&v / &l);
+                        assert!((&u * &u).mod_floor(n) == v.mod_floor(n));
+                        let exponents = add_exponents(e1, &exponents);
+                        let indices: BTreeSet<usize> = exponents.iter().filter(|&&(_, e)| e % 2 == 1).map(|&(i, _)| i as usize).collect();
+                        combined_count += 1;
+                        (u, v, exponents, indices)
                     }
                 }
+            };
 
+            if smooth_numbers.len() % 100 == 0 {
+                println!("Smooth relations {} ({} full, {} from {} large primes)",
+                    smooth_numbers.len(), full_count, combined_count, partials.len());
+            }
+
+            smooth_numbers.push((u, v, exponents));
+            csr_matrix.push(indices);
+            if smooth_numbers.len() >= expected_relations {
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
             }
         }
-    }
+        // Dropping the receiver also makes any worker blocked on send return
+        drop(rx);
+
+        for worker in workers {
+            let p = worker.join().expect("sieving thread panicked");
+            profile.polys += p.polys;
+            profile.candidates += p.candidates;
+            profile.poly_time += p.poly_time;
+            profile.first_poly_time += p.first_poly_time;
+            profile.sieve_time += p.sieve_time;
+            profile.scan_time += p.scan_time;
+            profile.check_time += p.check_time;
+        }
+    });
+
+    println!("Sieve profile: polynomial loop {:?} on {} threads", loop_start.elapsed(), threads);
+    println!("Sieve profile: {} polynomials, {} candidates, {} full + {} combined relations, {} partials",
+        profile.polys, profile.candidates, full_count, combined_count, partials.len());
+    println!("Sieve profile (summed over threads): polynomials {:?} (new a: {:?}), sieving {:?}, scanning {:?} of which checking candidates {:?}",
+        profile.poly_time, profile.first_poly_time, profile.sieve_time, profile.scan_time, profile.check_time);
 
     (smooth_numbers, csr_matrix)
-}
-
-/// Main sieving function for SIQS with parallelization
-fn siqs_sieve_parallel(n: &BigInt, factor_base: &Vec<i64>, range: i64) -> (Vec<(BigInt, BigInt, Vec<u8>)>, Vec<BTreeSet<usize>>) {
-    use rayon::prelude::*;
-    use std::sync::{Arc, Mutex};
-    
-    // Define number of threads to use
-    let num_threads = 4; // Adjust based on your system
-
-    let mut expected_relations = factor_base.len() + 100;
-    while expected_relations % 256 != 0 {
-        expected_relations += 1;
-    }
-
-    let mut mod_squares: Vec<Vec<i64>> = Vec::new();
-    for &p in factor_base.iter() {
-        let solutions = modular_sqrt(n, p);
-        mod_squares.push(solutions);
-    }
-
-    let mut logs = vec![0; factor_base.len()];
-    for (i, &p) in factor_base.iter().enumerate() {
-        logs[i] = (p as f64).log2().round() as i64;
-    }
-
-    let n_arc = Arc::new(n.clone());
-    let factor_base_arc = Arc::new(factor_base.clone());
-    let logs_arc = Arc::new(logs);
-    let mod_squares_arc = Arc::new(mod_squares);
-
-    let smooth_numbers = Arc::new(Mutex::new(Vec::new()));
-    let csr_matrix = Arc::new(Mutex::new(Vec::new()));
-    let relations_count = Arc::new(Mutex::new(0));
-
-    let mut poly_num = 0;
-    let mut g = Poly {
-        coefficients: Vec::new(),
-        a: BigInt::from(0),
-        b: BigInt::from(0)
-    };
-    let mut h = Poly {
-        coefficients: Vec::new(),
-        a: BigInt::from(0),
-        b: BigInt::from(0)
-    };
-    let mut b_arr = Vec::new();
-    let mut inv_arr = Vec::new();
-
-    while *relations_count.lock().unwrap() < expected_relations {
-        if poly_num == 0 {
-            (g, h, b_arr, inv_arr) = siqs_first_poly(&n_arc, range, &factor_base_arc, &mod_squares_arc);
-        } else {
-            (g, h, inv_arr) = siqs_next_poly(&n_arc, &factor_base_arc, poly_num, g, &b_arr, &mod_squares_arc, &mut inv_arr);
-        }
-        poly_num += 1;
-
-        if poly_num > 2i32.pow(b_arr.len() as u32 - 1) {
-            poly_num = 0;
-        }
-
-        // Create sieve array in parallel
-        let sieve_arr = {
-            let mut sieve_arr: Vec<BigInt> = vec![BigInt::zero(); 2 * range as usize + 1];
-            
-            // Split factor base into chunks for parallelization
-            let chunk_size = (factor_base_arc.len() / num_threads).max(1);
-            
-            let sieve_chunks: Vec<_> = (0..factor_base_arc.len())
-                .collect::<Vec<_>>()
-                .chunks(chunk_size)
-                .map(|chunk| chunk.to_vec())
-                .collect();
-                
-            let sieve_results: Vec<Vec<(usize, BigInt)>> = sieve_chunks.par_iter()
-                .map(|indices| {
-                    let mut local_results = Vec::new();
-                    
-                    for &i in indices {
-                        let p = factor_base_arc[i];
-                        if inv_arr[i].1 == BigInt::from(-1) || p <= 20 {
-                            continue;
-                        }
-                        
-                        let inv_sol_1 = &inv_arr[i].1.to_i64().unwrap();
-                        let i_start_1 = -((range + inv_sol_1) / p);
-                        let a_start_1 = inv_sol_1 + &i_start_1 * p;
-                        let start_1 = &a_start_1 + &range;
-                        let end = 2 * &range + 1;
-                        
-                        for j in (start_1..end).step_by(p as usize) {
-                            local_results.push((j as usize, logs_arc[i].clone().into()));
-                        }
-                        
-                        let inv_sol_2 = &inv_arr[i].2.to_i64().unwrap();
-                        let i_start_2 = -((range + inv_sol_2) / p);
-                        let a_start_2 = inv_sol_2 + i_start_2 * p;
-                        let start_2 = a_start_2 + range;
-                        
-                        for j in (start_2..end).step_by(p as usize) {
-                            local_results.push((j as usize, logs_arc[i].clone().into()));
-                        }
-                    }
-                    
-                    local_results
-                })
-                .collect();
-                
-            // Combine results from all threads
-            for chunk_results in sieve_results {
-                for (idx, value) in chunk_results {
-                    if idx < sieve_arr.len() {
-                        sieve_arr[idx] += value;
-                    }
-                }
-            }
-
-            sieve_arr
-        };
-
-        let sqrt_n = n_arc.sqrt();
-        let limit = (range * sqrt_n).bits() - 1 - 25;
-        
-        let g_arc = Arc::new(g.clone());
-        let h_arc = Arc::new(h.clone());
-        
-        // Process sieve array in parallel chunks
-        let chunk_size = (sieve_arr.len() / num_threads).max(1);
-        (0..sieve_arr.len()).collect::<Vec<_>>()
-            .par_chunks(chunk_size)
-            .for_each(|chunk| {
-                let mut local_smooths = Vec::new();
-                let mut local_csr = Vec::new();
-                
-                for &i in chunk {
-                    let val = &sieve_arr[i];
-                    if val >= &BigInt::from(limit) {
-                        let x = i as i64 - range;
-                        let gx = eval_poly(&g_arc.coefficients, x);
-                        
-                        // Using the trial division function with the shared factor_base_arc
-                        if let Some((factor_exponents, factor_indices)) = siqs_trial_division_parallel(gx.clone(), &factor_base_arc) {
-                            let u = eval_poly(&h_arc.coefficients, x);
-                            let v = gx;
-                            
-                            // We skip the assertion in parallel code to avoid issues with locks
-                            // assert!((&u * &u) % n_arc == &v % n_arc);
-                            
-                            local_smooths.push((u, v, factor_exponents));
-                            local_csr.push(factor_indices);
-                        }
-                    }
-                }
-                
-                // Acquire lock only once to add all local results
-                if !local_smooths.is_empty() {
-                    let mut smooth_lock = smooth_numbers.lock().unwrap();
-                    let mut csr_lock = csr_matrix.lock().unwrap();
-                    let mut count_lock = relations_count.lock().unwrap();
-                    
-                    for i in 0..local_smooths.len() {
-                        smooth_lock.push(local_smooths[i].clone());
-                        csr_lock.push(local_csr[i].clone());
-                        *count_lock += 1;
-                        
-                        println!("Smooth relations {}", smooth_lock.len());
-                    }
-                }
-            });
-        
-        // Early exit if we have enough relations
-        if *relations_count.lock().unwrap() >= expected_relations {
-            break;
-        }
-    }
-
-    // Fix the borrowing issue by extracting the data before returning
-    // Create local copies of the data before returning
-    let final_smooth_numbers = {
-        let lock = smooth_numbers.lock().unwrap();
-        lock.clone()
-    };
-    
-    let final_csr_matrix = {
-        let lock = csr_matrix.lock().unwrap();
-        lock.clone()
-    };
-
-    // Return the collected results
-    (final_smooth_numbers, final_csr_matrix)
 }
 
 
@@ -1150,456 +1327,392 @@ fn fast_gaussian_elimination_mod2(matrix: &mut Vec<Vec<u8>>) -> Vec<Vec<usize>> 
     solution_vectors
 }
 
-unsafe fn xor_rows_avx2(target: &mut BitVec<u64>, source: &BitVec<u64>) {
-    let len = target.len();
-    
-
-    let chunks = len / 256;
-    // let remainder = len % 256;
-
-    for i in 0..chunks {
-        // Load 256 bits (4 x u64) from each slice.
-        let ptr_target = target.as_bitptr().pointer().add(i * 4) as *mut __m256i;
-        let ptr_source = source.as_bitptr().pointer().add(i * 4) as *const __m256i;
-        let a = _mm256_loadu_si256(ptr_target);
-        let b = _mm256_loadu_si256(ptr_source);
-        // Compute the XOR.
-        let r = _mm256_xor_si256(a, b);
-        // Store the result back.
-        _mm256_storeu_si256(ptr_target, r);
+/// x ^= y over whole u64 words. A plain loop like this is auto-vectorised by
+/// the compiler, and unlike a 256-bit-chunk version it covers every word.
+fn xor_words(x: &mut [u64], y: &[u64]) {
+    for (a, b) in x.iter_mut().zip(y) {
+        *a ^= *b;
     }
 }
 
-fn fast_gaussian_elimination_mod2_bitmode(matrix: &mut Vec<BitVec<u64>>, smooth_numbers: &[(BigInt, BigInt, Vec<u8>)], factor_base: &Vec<i64>, n: &BigInt, csr_matrix: &Vec<BTreeSet<usize>>) -> Option<(BigInt, BigInt)> {
-    let mut marks = vec![false; matrix.len()];
+/// Finds dependencies of a GF(2) matrix: sets of rows that sum to zero.
+/// Gaussian elimination after Koç and Arachchige,
+/// "A fast algorithm for Gaussian elimination over GF(2)":
+/// https://www.cs.umd.edu/~gasarch/TOPICS/factoring/fastgauss.pdf
+///
+/// `rows[r]` lists the columns (in `0..num_cols`) set in row r. The matrix is
+/// stored transposed, one bit row per column with one bit per row, packed
+/// into u64 words.
+///
+/// For each column, its first set row becomes the pivot and the column is
+/// added to every other column that has that row set. Each row that never
+/// becomes a pivot (a "free" row) then gives a dependency: itself plus the
+/// pivot row of every column in which it is set.
+fn gf2_dependencies(rows: &[Vec<usize>], num_cols: usize) -> Vec<Vec<usize>> {
+    let num_rows = rows.len();
+    let words = (num_rows + 63) / 64;
 
-    let mut rows = matrix.len();
-    let mut cols = matrix[0].len();
-    let mut transpose: Vec<BitVec<u64>> = vec![BitVec::repeat(false, rows); cols];
-
-    // _print_bit_matrix(matrix);
-
-    println!("Transposing the matrix");
-
-    // Transpose the matrix to allow column operations
-    for (i, row) in csr_matrix.iter().enumerate() {
-        for &col in row.iter() {
-            transpose[col].set(i, true);
+    let mut transpose: Vec<Vec<u64>> = vec![vec![0u64; words]; num_cols];
+    for (r, row) in rows.iter().enumerate() {
+        for &col in row {
+            transpose[col][r / 64] ^= 1u64 << (r % 64);
         }
     }
 
-    rows = cols;
-    cols = matrix.len();
+    let bit = |row: &[u64], r: usize| (row[r / 64] >> (r % 64)) & 1 == 1;
 
-    println!("Started column operations for Gaussian elimination");
-    let start = Instant::now();
-    for i in 0..rows {
-        let first_one = transpose[i].leading_zeros();
-        if first_one < cols {
-            marks[first_one] = true;
+    // pivot[c] = row chosen as pivot for column c, if any
+    let mut pivot: Vec<Option<usize>> = vec![None; num_cols];
+    let mut is_pivot = vec![false; num_rows];
+    let mut pivot_row = vec![0u64; words];
+    for c in 0..num_cols {
+        // First set bit of this column = its pivot row
+        let Some(w) = transpose[c].iter().position(|&x| x != 0) else { continue };
+        let r = w * 64 + transpose[c][w].trailing_zeros() as usize;
+        pivot[c] = Some(r);
+        is_pivot[r] = true;
 
-            for k in (0..i).chain(i + 1..rows) {
-                if transpose[k][first_one] {
-                    let row = transpose[i].clone();
-                    // transpose[k] ^= &row;
-                    unsafe { xor_rows_avx2(&mut transpose[k], &row) };
-                }
+        // Copy the pivot column once, then clear row r from all other columns
+        pivot_row.copy_from_slice(&transpose[c]);
+        for (k, col) in transpose.iter_mut().enumerate() {
+            if k != c && bit(col, r) {
+                xor_words(col, &pivot_row);
             }
         }
     }
-    let duration = start.elapsed();
-    println!("Column operations done in {:?}", duration);
 
-    let start1 = Instant::now();
-    for i in 0..marks.len() {
-        if !marks[i] {
-            let mut solution_vector = vec![0; cols];
-            solution_vector[i] = 1;
-            for n in 0..cols {
-                if marks[n] {
-                    for m in 0..rows {
-                        if transpose[m][n] && transpose[m][i] {
-                            solution_vector[n] = 1;
-                            break;
+    (0..num_rows)
+        .filter(|&r| !is_pivot[r])
+        .map(|free| {
+            let mut dependency = vec![free];
+            for c in 0..num_cols {
+                if let Some(p) = pivot[c] {
+                    if bit(&transpose[c], free) {
+                        dependency.push(p);
+                    }
+                }
+            }
+            dependency
+        })
+        .collect()
+}
+
+/// Hasher for small integer keys: one multiplication (Fibonacci hashing)
+/// instead of the default SipHash, which is built to resist hash flooding
+/// and is several times slower.
+#[derive(Default, Clone, Copy)]
+struct IndexHasher(u64);
+
+impl std::hash::Hasher for IndexHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type IndexSet = HashSet<usize, std::hash::BuildHasherDefault<IndexHasher>>;
+
+/// Symmetric difference (sum over GF(2)) of two sorted index lists.
+fn sym_diff(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] < b[j] {
+            out.push(a[i]);
+            i += 1;
+        } else if a[i] > b[j] {
+            out.push(b[j]);
+            j += 1;
+        } else {
+            i += 1;
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
+/// The matrix left over by structured Gaussian elimination.
+struct ReducedMatrix {
+    /// Columns (renumbered to `0..num_cols`) set in each remaining row.
+    rows: Vec<Vec<usize>>,
+    /// Original relation index of each remaining row.
+    original: Vec<usize>,
+    /// Row additions in the order done: (o, r) means row o += row r.
+    additions: Vec<(u32, u32)>,
+    num_relations: usize,
+    num_cols: usize,
+}
+
+impl ReducedMatrix {
+    /// Turns a dependency of the reduced rows into one of the original relations.
+    ///
+    /// Replays the row additions backwards: if row o is in the set after
+    /// "o += r", then before it the set also contains r (toggled, since a row
+    /// counted twice cancels).
+    fn expand(&self, dependency: &[usize]) -> Vec<usize> {
+        let mut in_set = vec![false; self.num_relations];
+        for &i in dependency {
+            in_set[self.original[i]] ^= true;
+        }
+        for &(o, r) in self.additions.iter().rev() {
+            if in_set[o as usize] {
+                in_set[r as usize] ^= true;
+            }
+        }
+        (0..self.num_relations).filter(|&i| in_set[i]).collect()
+    }
+}
+
+/// Structured Gaussian elimination, after Pomerance and Smith,
+/// "Reduction of Huge, Sparse Matrices over Finite Fields Via Created
+/// Catastrophes": https://math.dartmouth.edu/~carlp/PDF/paper86.pdf
+///
+/// `csr_matrix[r]` holds the columns set in relation r. Rows are relations and
+/// a dependency is a set of rows summing to zero. The columns are split into
+/// active and inactive ones; all columns start active. The steps are:
+///
+/// 1. A column of weight 0 is dropped (it doesn't constrain anything).
+/// 2. An active column of weight 1 can't be cancelled, so its only row can't
+///    be in any dependency: delete that row.
+/// 3. If there are more than `excess` rows beyond the number of nonzero
+///    columns (active and inactive), delete the heaviest rows.
+/// 4. A row with exactly one active column c is added to every other row that
+///    has c set. Column c then has weight 1 and step 2 deletes the row.
+/// 5. When no row qualifies for step 4, declare the heaviest active columns
+///    inactive (the "created catastrophe"), which brings more rows down to one
+///    active column.
+///
+/// When no active column has weight left, every remaining row lives in the
+/// inactive columns only. That is a much smaller matrix, solved densely. Each
+/// remaining row keeps track of which original relations were added into it,
+/// so its dependencies can be mapped back to the relations.
+///
+/// Every step keeps (rows − nonzero columns) the same or, in step 3, lowers it
+/// to `excess`, so the reduced matrix still has at least `excess` dependencies.
+fn structured_gaussian_elimination(csr_matrix: &[BTreeSet<usize>], num_cols: usize, excess: usize) -> ReducedMatrix {
+    let num_rows = csr_matrix.len();
+    let mut rows: Vec<Vec<usize>> = csr_matrix.iter().map(|r| r.iter().copied().collect()).collect();
+    let mut additions: Vec<(u32, u32)> = Vec::new();
+    let mut alive = vec![true; num_rows];
+    let mut live_rows = num_rows;
+
+    // Weight of every column. Only active columns also keep the set of their
+    // rows: inactive ones are never pivoted on, so their weight is enough, and
+    // fill-in there costs a counter update instead of a hash set update.
+    let mut active = vec![true; num_cols];
+    let mut col_weight = vec![0u32; num_cols];
+    let mut cols: Vec<IndexSet> = vec![IndexSet::default(); num_cols];
+    for (r, row) in rows.iter().enumerate() {
+        for &c in row {
+            cols[c].insert(r);
+            col_weight[c] += 1;
+        }
+    }
+    let mut live_cols = col_weight.iter().filter(|&&w| w > 0).count();
+    // Number of active columns set in each row
+    let mut active_weight: Vec<u32> = rows.iter().map(|r| r.len() as u32).collect();
+
+    // Active columns that may have dropped to weight 1, rows that may have
+    // dropped to one active column
+    let mut col_work: Vec<usize> = (0..num_cols).collect();
+    let mut row_work: Vec<usize> = (0..num_rows).collect();
+
+    macro_rules! delete_row {
+        ($r:expr) => {{
+            let r = $r;
+            alive[r] = false;
+            live_rows -= 1;
+            for &c in &rows[r] {
+                col_weight[c] -= 1;
+                if col_weight[c] == 0 {
+                    live_cols -= 1;
+                }
+                if active[c] {
+                    cols[c].remove(&r);
+                    col_work.push(c);
+                }
+            }
+            rows[r] = Vec::new();
+        }};
+    }
+
+    let mut catastrophes = 0;
+    loop {
+        loop {
+            // Step 2: delete the row of each active column of weight 1
+            if let Some(c) = col_work.pop() {
+                if active[c] && cols[c].len() == 1 {
+                    let r = *cols[c].iter().next().unwrap();
+                    delete_row!(r);
+                }
+                continue;
+            }
+
+            // Step 4: eliminate the active column of a row with only one
+            if let Some(r) = row_work.pop() {
+                if !alive[r] || active_weight[r] != 1 {
+                    continue;
+                }
+                let c = *rows[r].iter().find(|&&c| active[c]).unwrap();
+
+                let pivot_row = std::mem::take(&mut rows[r]);
+                let others: Vec<usize> = cols[c].iter().copied().filter(|&o| o != r).collect();
+                for o in others {
+                    // rows[o] += pivot_row, as a merge of two sorted lists,
+                    // updating column weights and sets on the way
+                    let old = std::mem::take(&mut rows[o]);
+                    let mut merged = Vec::with_capacity(old.len() + pivot_row.len());
+                    let (mut i, mut j) = (0, 0);
+                    while i < old.len() || j < pivot_row.len() {
+                        if j == pivot_row.len() || (i < old.len() && old[i] < pivot_row[j]) {
+                            merged.push(old[i]);
+                            i += 1;
+                        } else if i == old.len() || pivot_row[j] < old[i] {
+                            // Column k is new in row o
+                            let k = pivot_row[j];
+                            merged.push(k);
+                            col_weight[k] += 1;
+                            if col_weight[k] == 1 {
+                                live_cols += 1;
+                            }
+                            if active[k] {
+                                cols[k].insert(o);
+                                active_weight[o] += 1;
+                            }
+                            j += 1;
+                        } else {
+                            // Column k cancels out of row o
+                            let k = old[i];
+                            col_weight[k] -= 1;
+                            if col_weight[k] == 0 {
+                                live_cols -= 1;
+                            }
+                            if active[k] {
+                                cols[k].remove(&o);
+                                active_weight[o] -= 1;
+                                col_work.push(k);
+                            }
+                            i += 1;
+                            j += 1;
                         }
                     }
-                }
-            }
-
-            if let Some((factor1, factor2)) = find_factors_from_dependencies(&smooth_numbers, &factor_base, &solution_vector, &n) {
-                println!("Finding solution vector for successful factorization took {:?}", start1.elapsed());
-                return Some((factor1, factor2));
-            }
-        }
-    }
-    let duration1 = start1.elapsed();
-    println!("Adding solution vectors done in {:?}", duration1);
-
-    None
-}
-
-fn csr_to_csc(csr_matrix: &Vec<BTreeSet<usize>>, cols: &usize) -> Vec<BTreeSet<usize>> {
-    let mut csc_matrix: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); *cols];
-
-    for (i, row) in csr_matrix.iter().enumerate() {
-        for &val in row.iter() {
-            csc_matrix[val].insert(i);
-        }
-    }
-
-    csc_matrix
-}
-
-fn csc_to_csr(csc_matrix: &Vec<BTreeSet<usize>>, rows: &usize) -> Vec<BTreeSet<usize>> {
-    let mut csr_matrix: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); *rows];
-
-    for (i, col) in csc_matrix.iter().enumerate() {
-        for &val in col.iter() {
-            csr_matrix[val].insert(i);
-        }
-    }
-
-    csr_matrix
-}
-
-/// Matrix reduction based on a paper:
-/// Reduction of Huge, Sparse Matrices over Finite Fields Via Created Catastrophes
-/// By Carl Pomerance and J. W. Smith
-/// https://math.dartmouth.edu/~carlp/PDF/paper86.pdf
-/// The implementation is not used. It is both incomplete and in parts probably incorrect.
-fn matrix_reduction(csr_matrix: &Vec<BTreeSet<usize>>, rows: &usize, cols: &usize) -> Option<(Vec<BTreeSet<usize>>, Vec<BTreeSet<usize>>, Vec<(usize, usize)>)> {
-
-    // Creating compressed sparse column (CSC) from compressed sparse row (CSR)
-    println!("Creating CSC from CSR");
-    let csc_matrix: Vec<BTreeSet<usize>> = csr_to_csc(csr_matrix, &cols);
-
-    let mut csr_matrix_copy = csr_matrix.clone();
-    let mut csc_matrix_copy = csc_matrix.clone();
-    
-    let mut csc_matrix_inactive: Vec<BTreeSet<usize>> = Vec::new();
-
-    let mut active_columns_remaining = true;
-
-    // Percentage which designates how much of columns to declare as inactive
-    let mut percentage = 0.05;
-    let mut inactive_columns: Vec<usize> = Vec::new();
-    let mut deleted_rows: Vec<usize> = Vec::new();
-    let mut row_additions: Vec<(usize, usize)> = Vec::new();
-
-    while active_columns_remaining {
-        active_columns_remaining = false;
-        // Eliminating rows and columns of the sparse matrix
-		// Based on paper https://math.dartmouth.edu/~carlp/PDF/paper86.pdf
-	
-		// Step 0 - Declare 5% of heaviest columns as inactive
-		println!("Starting step 0 - removing {}% of the heaviest columns", percentage*100.0);
-		// Calculate the weight of each column
-		let mut sizes: Vec<(usize, usize)> = csc_matrix_copy
-			.iter()
-			.enumerate()
-			.map(|(index, column)| (index, column.len()))
-			.collect();
-
-		sizes.sort_by(|a, b| b.1.cmp(&a.1));
-	
-		let count_to_remove = (percentage * (sizes.len() as f64)).ceil() as usize;
-	
-		for i in (0..count_to_remove).rev() {
-			for &val in csc_matrix_copy[sizes[i].0].iter() {
-				csr_matrix_copy[val].remove(&sizes[i].0);
-			}
-			
-			// Here we are only emptying the columns to remove
-			// If we remove columns the indicies will get shifted
-			csc_matrix_copy[sizes[i].0].clear();
-			inactive_columns.push(sizes[i].0);
-		}
-	
-		let mut i = 0;
-		let mut deleted = true;
-		let mut ejected_excess_rows;
-
-		println!("Step 1 and 2 - Ejecting columns of weight 0 and 1");
-		println!("Step 3 - Ejecting excess rows");
-		loop {
-			// Step 1 - Eject columns of weight 0
-			// Step 2 - Eject columns of weight 1 and corresponding row
-			while deleted {
-				deleted = false;
-		
-                i = 0;
-				while i < csc_matrix_copy.len() {
-		
-					if csc_matrix_copy[i].len() == 0 {
-						// csc_matrix_copy.remove(i);
-						// deleted = true;
-						i += 1;
-					} else if csc_matrix_copy[i].len() == 1 {
-						let column_copy = csc_matrix_copy[i].clone();
-						for &col_val in column_copy.iter() {
-							for &row_val in csr_matrix_copy[col_val].iter() {
-								csc_matrix_copy[row_val].remove(&col_val);
-							}
-			
-							// csr_matrix_copy.remove(col_val);
-							csr_matrix_copy[col_val].clear();
-							deleted_rows.push(col_val);
-						}
-		
-						// csc_matrix_copy.remove(i);
-						csc_matrix_copy[i].clear();
-						deleted = true;
-					} else {
-						i += 1;
-					}
-				}
-			}
-	
-			// Step 3 - Eject excess rows
-			ejected_excess_rows = false;
-			let number_of_rows = csr_matrix_copy.iter().filter(|set| !set.is_empty()).count();
-			let number_of_cols = csc_matrix_copy.iter().filter(|set| !set.is_empty()).count();
-			if number_of_rows > number_of_cols + 10 {
-				let mut row_sizes: Vec<(usize, usize)> = csr_matrix_copy
-					.iter()
-					.enumerate()
-					.map(|(index, row)| (index, row.len()))
-					.collect();
-		
-				row_sizes.sort_by(|a, b| b.1.cmp(&a.1));
-		
-				let count_rows_to_remove = number_of_rows - number_of_cols - 10;
-		
-				let row_indicies_to_remove: Vec<usize> = row_sizes.iter().take(count_rows_to_remove).map(|(i, _)| *i).collect();
-		
-				for &row_index in row_indicies_to_remove.iter() {
-					for &val in csr_matrix_copy[row_index].iter() {
-						csc_matrix_copy[val].remove(&row_index);
-					}
-				}
-
-				for (i, row) in csr_matrix_copy.iter_mut().enumerate() {
-					if row_indicies_to_remove.contains(&i) {
-						row.clear(); // Empty the BTreeSet at index `i`
-						deleted_rows.push(i);
-					}
-				}
-	
-				ejected_excess_rows = true;
-			}
-            
-			if !deleted && !ejected_excess_rows {
-				break;
-			}
-		}
-	
-		// Step 4 - Use rows of weight 1 to eliminate corresponding column
-        // Here we essentially add this row to all rows where in the
-        // corresponidng column we have a non-zero element
-        // lack implementation    
-	
-		println!("Step 4 - Eliminating rows with weight 1");
-		deleted = true;
-        print_csr_with_weights(&csr_matrix_copy, &csc_matrix_copy);
-		while deleted {
-			deleted = false;
-			i = 0;
-			while i < csr_matrix_copy.len() {
-				if csr_matrix_copy[i].len() == 1 {
-					if let Some(&col_index) = csr_matrix_copy[i].first() {
-						for &row_index in csc_matrix_copy[col_index].iter() {
-							csr_matrix_copy[row_index].remove(&col_index);
-
-                            if i != row_index {
-                                row_additions.push((i, row_index));
-                            }
-						}
-	
-						csc_matrix_copy[col_index].clear();
-					}
-	
-					csr_matrix_copy[i].clear();
-					deleted_rows.push(i);
-					deleted = true;
-				}
-				i += 1;
-			}
-		}
-	
-		for col in csc_matrix_copy.iter() {
-			if col.len() > 0 {
-				active_columns_remaining = true;
-                percentage = 0.001;
-			}
-		}
-    }
-
-    inactive_columns.sort();
-	for i in 0..inactive_columns.len() {
-		csc_matrix_inactive.push(csc_matrix[inactive_columns[i]].clone());
-    }
-	
-	let mut csr_matrix_inactive = csc_to_csr(&csc_matrix_inactive, &rows);
-
-    println!("Repeating row operations on the inactive part");
-
-    for (row1, row2) in row_additions.iter() {
-        csr_matrix_inactive[*row2] = csr_matrix_inactive[*row2].symmetric_difference(&csr_matrix_inactive[*row1]).cloned().collect();
-    }
-
-    csc_matrix_inactive = csr_to_csc(&csr_matrix_inactive, &cols);
-
-    // Now we preform the recorded operations on the inactive part
-    for &deleted_row in deleted_rows.iter() {
-        for &col_index in csr_matrix_inactive[deleted_row].iter() {
-            csc_matrix_inactive[col_index].remove(&deleted_row);
-        }
-
-          csr_matrix_inactive[deleted_row].clear();
-    }
-
-    // csr_matrix_inactive.retain(|row| !row.is_empty());
-    // csc_matrix_inactive.retain(|col| !col.is_empty());
-
-    Some((csc_matrix_inactive, csr_matrix_inactive, row_additions))
-}
-
-/// Gaussian elimination for matrix in CSR format
-fn gaussian_elimination_mod2_csr(csr_matrix: &mut Vec<BTreeSet<usize>>, factor_base_length: &usize, smooth_numbers: &[(BigInt, BigInt)], n: &BigInt) -> Option<(BigInt, BigInt)> {
-    let rows = smooth_numbers.len();
-    let cols = factor_base_length;
-
-    let (mut csc_matrix_inactive, mut csr_matrix_inactive, row_additions) = match matrix_reduction(csr_matrix, &rows, &cols) {
-        Some((csc, csr, row_additions)) => (csc, csr, row_additions),
-        None => return None,
-    };
-
-    let mut marks = vec![false; csr_matrix_inactive.len()];
-
-    println!("Starting column operations");
-    let start = Instant::now();
-    for i in 0..csc_matrix_inactive.len() {
-        let column = csc_matrix_inactive[i].clone();
-        if let Some(&non_zero) = column.first() {
-            marks[non_zero] = true;
-
-            for j in 0..csc_matrix_inactive.len() {
-                if j != i {
-                    if csc_matrix_inactive[j].contains(&non_zero) {
-                        let new_column: BTreeSet<usize> = csc_matrix_inactive[j].symmetric_difference(&column).cloned().collect();
-                        csc_matrix_inactive[j] = new_column;
+                    rows[o] = merged;
+                    additions.push((o as u32, r as u32));
+                    if active_weight[o] == 1 {
+                        row_work.push(o);
                     }
                 }
+                // Column c is now set in row r only
+                rows[r] = pivot_row;
+                delete_row!(r);
+                continue;
             }
+
+            break;
         }
-    }
-    let duration = start.elapsed();
-    println!("Finished column operations in {:?}", duration);
 
-    csr_matrix_inactive = csc_to_csr(&csc_matrix_inactive, &rows);
+        // Step 3: delete the heaviest rows beyond the excess we want to keep
+        if live_rows > live_cols + excess {
+            let mut by_weight: Vec<usize> = (0..num_rows).filter(|&r| alive[r]).collect();
+            by_weight.sort_by_key(|&r| std::cmp::Reverse(rows[r].len()));
+            let count = live_rows - live_cols - excess;
+            for &r in by_weight.iter().take(count) {
+                delete_row!(r);
+            }
+            continue;
+        }
 
-    for (row_num, mark) in marks.iter().enumerate() {
-        let mut dependecy_set: HashSet<usize> = HashSet::new();
-        if !mark && csr_matrix_inactive[row_num].len() > 0 {
-            dependecy_set.insert(row_num);
-            for i in 0..csc_matrix_inactive.len() {
-                if csc_matrix_inactive[i].contains(&row_num) {
-                    dependecy_set.extend(
-                        csc_matrix_inactive[i]
-                            .iter()
-                            .filter(|&&element| marks[element])
-                    );
+        // Step 5: make the heaviest active columns inactive
+        let mut heavy: Vec<usize> = (0..num_cols).filter(|&c| active[c] && col_weight[c] > 0).collect();
+        if heavy.is_empty() {
+            break;
+        }
+        let count = heavy.len() / 200 + 1;
+        if count < heavy.len() {
+            heavy.select_nth_unstable_by_key(count - 1, |&c| std::cmp::Reverse(col_weight[c]));
+            heavy.truncate(count);
+        }
+        catastrophes += 1;
+        for c in heavy {
+            active[c] = false;
+            for &r in cols[c].iter() {
+                active_weight[r] -= 1;
+                if active_weight[r] == 1 {
+                    row_work.push(r);
                 }
             }
-
-            if let Some((factor1, factor2)) = find_factors_from_dependencies_2(&smooth_numbers, &dependecy_set, &n) {
-                println!("Factors {}, {}", factor1, factor2);
-            }
+            cols[c] = IndexSet::default();
         }
     }
+    println!("Structured elimination made {} catastrophes", catastrophes);
 
-    None
+    // What's left: live rows, set only in inactive columns. Renumber those.
+    let mut new_index = vec![usize::MAX; num_cols];
+    let mut reduced_cols = 0;
+    for c in 0..num_cols {
+        if col_weight[c] > 0 {
+            debug_assert!(!active[c], "an active column survived the reduction");
+            new_index[c] = reduced_cols;
+            reduced_cols += 1;
+        }
+    }
+    debug_assert_eq!(reduced_cols, live_cols);
+    let mut reduced = ReducedMatrix { rows: Vec::new(), original: Vec::new(), additions, num_relations: num_rows, num_cols: reduced_cols };
+    for r in (0..num_rows).filter(|&r| alive[r]) {
+        reduced.rows.push(rows[r].iter().map(|&c| new_index[c]).collect());
+        reduced.original.push(r);
+    }
+    reduced
 }
 
+/// Given a dependency (indices of relations u_i^2 = v_i (mod n) whose exponent
+/// vectors sum to all-even), compute x = prod u_i and y = sqrt(prod v_i), both
+/// mod n, and try gcd(x +- y, n).
 fn find_factors_from_dependencies(
-    smooth_numbers: &[(BigInt, BigInt, Vec<u8>)],
+    smooth_numbers: &[(BigInt, BigInt, Exponents)],
     factor_base: &Vec<i64>,
-    solution_vector: &Vec<usize>,
+    dependency: &[usize],
     n: &BigInt,
 ) -> Option<(BigInt, BigInt)> {
+    // Exponent vectors may carry one extra entry past the factor base (the sign).
+    // A dependency makes every entry even, including the sign, so the product of
+    // the v's is a positive square and only the prime entries are used below.
+    let mut product = vec![0u32; factor_base.len() + 1];
+
     let mut x = BigInt::one();
-    // let mut y = BigInt::one();
-    
-    // println!("Trying to find factors using dependecy");
-    // println!("Multiplying smooth numbers based on the dependecy vector");
-    let start = Instant::now();
-    let mut product = vec![0u16; factor_base.len()];
-
-    for i in 0..solution_vector.len() {
-        if solution_vector[i] == 1 {
-            let (ref xi, _, ref exponent_vector) = smooth_numbers[i];
-
-            for (i, exponent) in exponent_vector.iter().enumerate() {
-                product[i] += *exponent as u16;
-            }
-            x = x * xi;
+    for &i in dependency {
+        let (ref xi, _, ref exponent_vector) = smooth_numbers[i];
+        for &(j, exponent) in exponent_vector.iter() {
+            product[j as usize] += exponent as u32;
         }
+        x = (x * xi).mod_floor(n);
     }
-    let duration = start.elapsed();
 
-    // we are halving all the exponents to take square root of y
+    // Halve all the exponents to take the square root of y
     let mut sqrt_y: BigInt = BigInt::one();
-    for i in 0..product.len() {
-        product[i] /= 2;
-        
+    for i in 0..factor_base.len() {
+        debug_assert!(product[i] % 2 == 0, "dependency has an odd exponent");
         if product[i] > 0 {
-            for _ in 0..product[i] {
-                sqrt_y *= factor_base[i];
-            }
+            let p_pow = BigInt::from(factor_base[i]).modpow(&BigInt::from(product[i] / 2), n);
+            sqrt_y = (sqrt_y * p_pow).mod_floor(n);
         }
     }
+    debug_assert!(product[factor_base.len()] % 2 == 0, "dependency has an odd sign");
 
     // GCD computation (could be extracted to a separate function)
     let gcd = |a: &BigInt, b: &BigInt| -> BigInt {
         a.gcd(b)
     };
 
-    // Try both x+y and x-y for potential factors
-    let candidates = [
-        &x + &sqrt_y,  // larger + smaller
-        if &x > &sqrt_y { &x - &sqrt_y } else { &sqrt_y - &x }
-    ];
-
-    for candidate in &candidates {
-        let potential_factor = gcd(candidate, n);
-        if potential_factor != BigInt::one() && potential_factor != *n {
-            return Some((potential_factor.clone(), n / potential_factor));
-        }
-    }
-
-    None
-}
-
-fn find_factors_from_dependencies_2(
-    smooth_numbers: &[(BigInt, BigInt)],
-    solution_vector: &HashSet<usize>,
-    n: &BigInt,
-) -> Option<(BigInt, BigInt)> {
-    let mut x = BigInt::one();
-    let mut y = BigInt::one();
-
-    for &val in solution_vector.iter() {
-        let (ref xi, ref x2) = smooth_numbers[val];
-            x = x * xi;
-            y = y * x2;
-    }
-
-    // GCD computation (could be extracted to a separate function)
-    let gcd = |a: &BigInt, b: &BigInt| -> BigInt {
-        a.gcd(b)
-    };
-
-    let sqrt_y = integer_sqrt(&y);
     // Try both x+y and x-y for potential factors
     let candidates = [
         &x + &sqrt_y,  // larger + smaller
@@ -1636,13 +1749,79 @@ fn calculate_optimal_parameters(n: &BigInt) -> (usize, i64) {
     (factor_base_size, sieve_range)
 }
 
-fn quadratic_sieve(n: BigInt) -> Option<(BigInt, BigInt)> {
-    // let (mut factor_base_size, mut sieve_range) = calculate_optimal_parameters(&n);
-    // factor_base_size = 100000;
-    // sieve_range = 2500000000;
-    let num_digits = n.to_str_radix(10).len();
-    let (mut factor_base_size, mut sieve_range) = siqs_choose_parameters(num_digits);
-    println!("Factor base size {}; Sieve range {}", factor_base_size, sieve_range);
+/// Command-line options. The parameter overrides are for tuning experiments.
+#[derive(Default)]
+struct Options {
+    /// Shrink the matrix by structured Gaussian elimination first
+    reduce: bool,
+    factor_base_size: Option<usize>,
+    sieve_range: Option<i64>,
+    lp_multiplier: Option<u64>,
+    /// Sieving threads (default: all logical CPUs)
+    threads: Option<usize>,
+    /// Knuth-Schroeppel multiplier (default: chosen automatically; 1 = none)
+    multiplier: Option<u64>,
+    /// Sieve threshold slack in bits (default: 27 + log2 of the large prime multiplier)
+    slack: Option<u64>,
+}
+
+/// Knuth-Schroeppel multiplier: the small squarefree k for which sieving kn
+/// instead of n is expected to give the most smooth values.
+///
+/// For each k it scores the average log contribution of small primes to
+/// g(x) = (ax+b)^2 - kn, minus the cost of kn being k times larger
+/// (values grow by sqrt(k)): an odd prime p contributes 2 ln p / (p - 1) when
+/// kn is a square mod p (two roots), ln p / p when p | k (one root), and 0
+/// otherwise; 2 contributes 2 ln 2, ln 2 or ln 2 / 2 depending on kn mod 8.
+fn choose_multiplier(n: &BigInt) -> u64 {
+    const CANDIDATES: [u64; 46] = [
+        1, 2, 3, 5, 6, 7, 10, 11, 13, 14, 15, 17, 19, 21, 22, 23, 26, 29, 30, 31,
+        33, 34, 35, 37, 38, 39, 41, 42, 43, 46, 47, 51, 53, 55, 57, 58, 59, 61,
+        62, 65, 66, 67, 69, 70, 71, 73,
+    ];
+    let odd_primes: Vec<i64> = (3..2000i64).step_by(2).filter(|&c| is_prime(&(c as u32), None).probably()).collect();
+    let ln2 = std::f64::consts::LN_2;
+
+    let mut best = (f64::NEG_INFINITY, 1);
+    for &k in CANDIDATES.iter() {
+        let kn = n * k;
+        let mut score = -0.5 * (k as f64).ln();
+        score += match mod_i64(&kn, 8) {
+            1 => 2.0 * ln2,
+            5 => ln2,
+            3 | 7 => 0.5 * ln2,
+            _ => 0.5 * ln2, // kn even: 2 | k
+        };
+        for &p in &odd_primes {
+            let lnp = (p as f64).ln();
+            if k % p as u64 == 0 {
+                score += lnp / p as f64;
+            } else if is_quadratic_residue(&kn, p) {
+                score += 2.0 * lnp / (p - 1) as f64;
+            }
+        }
+        if score > best.0 {
+            best = (score, k);
+        }
+    }
+    best.1
+}
+
+/// Factors n.
+fn quadratic_sieve(n: BigInt, options: &Options) -> Option<(BigInt, BigInt)> {
+    let reduce = options.reduce;
+    // Sieve kn for a small multiplier k; relations u^2 = v (mod kn) also hold
+    // mod n, and the square root step below works mod n
+    let multiplier = options.multiplier.unwrap_or_else(|| choose_multiplier(&n));
+    let original_n = n;
+    let n = &original_n * multiplier;
+    println!("Multiplier {}", multiplier);
+    let (factor_base_size, sieve_range, lp_multiplier) = siqs_choose_parameters(&n);
+    let factor_base_size = options.factor_base_size.unwrap_or(factor_base_size);
+    let sieve_range = options.sieve_range.unwrap_or(sieve_range);
+    let lp_multiplier = options.lp_multiplier.unwrap_or(lp_multiplier);
+    let threads = options.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |t| t.get()));
+    println!("Factor base size {}; Sieve range {}; Large prime multiplier {}; Threads {}", factor_base_size, sieve_range, lp_multiplier, threads);
 
     let mut factor_base = generate_factor_base(&n, factor_base_size);
 
@@ -1650,7 +1829,7 @@ fn quadratic_sieve(n: BigInt) -> Option<(BigInt, BigInt)> {
 
     let start_sieve = Instant::now();
     // let (smooth_numbers, mut exponent_matrix, mut csr_matrix) = sieve_segment(&n, &factor_base, sieve_range);
-    let (smooth_numbers, csr_matrix) = siqs_sieve(&n, &factor_base, sieve_range);
+    let (smooth_numbers, csr_matrix) = siqs_sieve(&n, &factor_base, sieve_range, lp_multiplier, threads, options.slack);
     println!("Sieving took {:?}", start_sieve.elapsed());
 
     if smooth_numbers.len() < factor_base.len() - 2 {
@@ -1658,24 +1837,93 @@ fn quadratic_sieve(n: BigInt) -> Option<(BigInt, BigInt)> {
         return None;
     }
     println!("Generated {:?} smooth numbers", smooth_numbers.len());
+    let distinct_v: HashSet<&BigInt> = smooth_numbers.iter().map(|(_, v, _)| v).collect();
+    println!("Duplicate relations (same g(x)): {}", smooth_numbers.len() - distinct_v.len());
 
-    let mut exponent_matrix: Vec<BitVec<u64>> = vec![BitVec::repeat(false, factor_base.len()); smooth_numbers.len()];
+    // One column per factor base prime plus one for the sign (-1)
+    let num_cols = factor_base.len() + 1;
     let start_gauss = Instant::now();
-    if let Some((factor1, factor2)) = fast_gaussian_elimination_mod2_bitmode(&mut exponent_matrix, &smooth_numbers, &factor_base, &n, &csr_matrix) {
-        println!("Gaussian took {:?}", start_gauss.elapsed());
-        return Some((factor1, factor2));
-    }
+    let reduced = if reduce {
+        let start = Instant::now();
+        let reduced = structured_gaussian_elimination(&csr_matrix, num_cols, 64);
+        println!("Structured elimination: {} x {} matrix reduced to {} x {} with {} row additions in {:?}",
+            csr_matrix.len(), num_cols, reduced.rows.len(), reduced.num_cols, reduced.additions.len(), start.elapsed());
+        Some(reduced)
+    } else {
+        None
+    };
 
-    None
+    let start = Instant::now();
+    let dependencies = match &reduced {
+        Some(reduced) => gf2_dependencies(&reduced.rows, reduced.num_cols),
+        None => {
+            let rows: Vec<Vec<usize>> = csr_matrix.iter().map(|r| r.iter().copied().collect()).collect();
+            gf2_dependencies(&rows, num_cols)
+        }
+    };
+    println!("Dense elimination took {:?}", start.elapsed());
+
+    let start = Instant::now();
+    let mut result = None;
+    for (tried, dependency) in dependencies.iter().enumerate() {
+        // Map a dependency of the reduced matrix back to the original relations
+        let expanded;
+        let dependency = match &reduced {
+            Some(reduced) => { expanded = reduced.expand(dependency); &expanded }
+            None => dependency,
+        };
+        if dependency.is_empty() {
+            continue;
+        }
+        if let Some(factors) = find_factors_from_dependencies(&smooth_numbers, &factor_base, dependency, &original_n) {
+            println!("Square roots took {:?}", start.elapsed());
+            println!("Found a factor after trying {} of {} dependencies", tried + 1, dependencies.len());
+            result = Some(factors);
+            break;
+        }
+    }
+    if result.is_none() {
+        println!("Tried all {} dependencies without a factor", dependencies.len());
+    }
+    println!("Gaussian took {:?}", start_gauss.elapsed());
+
+    result
 }
 
 fn main() {
     use std::str::FromStr;
 
-    // Enter number here
-    let n = BigInt::from_str("282234318241971160351388728484979216908314956527143743040333855841397559437268273").expect("Invalid input number");
+    // Usage: quadraticSieve [--no-reduce] [--fb=N] [--m=N] [--lp=N] [--threads=N] [--k=N] [--slack=N] [--no-simd] [n]
+    //   --no-reduce  skip structured Gaussian elimination before the dense one
+    //   --fb, --m    factor base size and sieve half-width M (default: by size of n)
+    //   --lp         large prime multiplier (1 turns large primes off)
+    //   --threads    sieving threads (default: all logical CPUs)
+    //   --k          Knuth-Schroeppel multiplier (default: chosen automatically)
+    //   --slack      sieve threshold slack in bits (default: 27 + log2 of --lp)
+    //   --no-simd    don't use AVX2 even if the CPU has it
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut options = Options { reduce: true, ..Default::default() };
+    for arg in args.iter().filter(|a| a.starts_with("--")) {
+        let (flag, value) = arg.split_once('=').unwrap_or((arg.as_str(), ""));
+        match flag {
+            "--no-reduce" => options.reduce = false,
+            "--fb" => options.factor_base_size = Some(value.parse().expect("--fb=N")),
+            "--m" => options.sieve_range = Some(value.parse().expect("--m=N")),
+            "--lp" => options.lp_multiplier = Some(value.parse().expect("--lp=N")),
+            "--threads" => options.threads = Some(value.parse::<usize>().expect("--threads=N").max(1)),
+            "--slack" => options.slack = Some(value.parse().expect("--slack=N")),
+            "--no-simd" => USE_SIMD.store(false, std::sync::atomic::Ordering::Relaxed),
+            "--k" => options.multiplier = Some(value.parse::<u64>().expect("--k=N").max(1)),
+            _ => panic!("unknown option {}", arg),
+        }
+    }
+    // Number to factor: first non-flag argument, or the default below
+    let input = args.iter().find(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| {
+        "282234318241971160351388728484979216908314956527143743040333855841397559437268273".to_string()
+    });
+    let n = BigInt::from_str(&input).expect("Invalid input number");
 
-    if let Some((factor1, factor2)) = quadratic_sieve(n) {
+    if let Some((factor1, factor2)) = quadratic_sieve(n, &options) {
         println!("Factors: {}, {}", factor1, factor2);
     } else {
         println!("Failed to factorize.");
