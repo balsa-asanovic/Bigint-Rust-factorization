@@ -29,6 +29,28 @@ Enter a number, pick a method and press **Factor**. The progress bar shows how f
 
 ### Command line
 
+Run `factorize` without arguments for the interactive screen: type or paste a number, choose a method with ↑/↓ and threads with +/-, and press **Enter**. It shows a progress bar with the time left, and keeps a list of results; **Esc** cancels a run, **Ctrl+C** quits, and the results stay printed in the terminal afterwards.
+
+```
+  ┏━╸┏━┓┏━╸╺┳╸┏━┓┏━┓╻╺━┓┏━╸
+  ┣╸ ┣━┫┃   ┃ ┃ ┃┣┳┛┃┏━┛┣╸
+  ╹  ╹ ╹┗━╸ ╹ ┗━┛╹┗╸╹┗━╸┗━╸
+  Integer factorization  ·  trial division, Fermat, Pollard's rho, quadratic sieve
+╭ Number ───────────────────────────────────────────────────────────────────╮
+│ 1000000016000000063                                                       │
+╰──────────────────────────────────────────────────────────────── 19 digits ╯
+╭ Method ────────────────────╮╭─────────────────────────────────────────────╮
+│▶ Auto                      ││ Auto                                        │
+│  Trial division            ││ Picks methods by size: the fastest choice   │
+│  Fermat's method           ││ for any number                              │
+│  Pollard's rho (Floyd)     ││                                             │
+│  Pollard's rho (Brent)     ││ Threads: 4 of 4   (+/- to change)           │
+│  Quadratic sieve           ││                                             │
+╰────────────────────────────╯╰─────────────────────────────────────────────╯
+```
+
+With a number it factors it directly and prints the result, which suits scripts:
+
 ```bash
 factorize 1000000016000000063
 factorize -m qs 1376829625845551753637333535739511306397

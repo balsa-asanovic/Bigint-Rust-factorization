@@ -1,4 +1,9 @@
 //! `factorize`: command-line front end for the factorization library.
+//!
+//! With a number it factors it and prints the result; without one it opens
+//! an interactive terminal UI (see `tui.rs`).
+
+mod tui;
 
 use clap::Parser;
 use factorization::{factorize, Error, Method, Observer, Options, Progress, QsOptions};
@@ -9,12 +14,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Factor an integer into primes.
+/// Factor an integer into primes. Run without a number for the interactive screen.
 #[derive(Parser)]
 #[command(version, about, after_help = METHODS_HELP)]
 struct Args {
-    /// The number to factor (digits; spaces, commas and underscores are ignored)
-    number: String,
+    /// The number to factor (digits; spaces, commas and underscores are ignored).
+    /// Leave it out to open the interactive screen.
+    number: Option<String>,
 
     /// Factorization method
     #[arg(short, long, default_value = "auto", value_parser = parse_method)]
@@ -70,6 +76,7 @@ const METHODS_HELP: &str = "Methods:
   qs      self-initialising quadratic sieve, for hard numbers of ~20-90 digits
 
 Examples:
+  factorize                      (interactive screen)
   factorize 1000000016000000063
   factorize -m qs 1376829625845551753637333535739511306397";
 
@@ -137,7 +144,10 @@ static CLI: std::sync::OnceLock<Cli> = std::sync::OnceLock::new();
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    let n = match parse_number(&args.number) {
+    let Some(number) = args.number.as_deref() else {
+        return interactive(&args);
+    };
+    let n = match parse_number(number) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("error: {}", e);
@@ -145,21 +155,7 @@ fn main() -> ExitCode {
         }
     };
 
-    if args.no_simd {
-        factorization::set_simd(false);
-    }
-    let mut options = Options::default();
-    if let Some(t) = args.threads {
-        options.threads = t.max(1);
-    }
-    options.qs = QsOptions {
-        factor_base_size: args.fb,
-        sieve_range: args.sieve_range,
-        lp_multiplier: args.lp,
-        multiplier: args.multiplier,
-        slack: args.slack,
-        no_reduce: args.no_reduce,
-    };
+    let options = options_from(&args);
 
     let bar = if args.quiet { ProgressBar::hidden() } else { ProgressBar::new_spinner() };
     bar.enable_steady_tick(Duration::from_millis(120));
@@ -191,6 +187,42 @@ fn main() -> ExitCode {
             eprintln!("Cancelled after {:.1} s", elapsed.as_secs_f64());
             ExitCode::from(130)
         }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Library options from the command-line flags
+fn options_from(args: &Args) -> Options {
+    if args.no_simd {
+        factorization::set_simd(false);
+    }
+    let mut options = Options::default();
+    if let Some(t) = args.threads {
+        options.threads = t.max(1);
+    }
+    options.qs = QsOptions {
+        factor_base_size: args.fb,
+        sieve_range: args.sieve_range,
+        lp_multiplier: args.lp,
+        multiplier: args.multiplier,
+        slack: args.slack,
+        no_reduce: args.no_reduce,
+    };
+    options
+}
+
+/// The interactive screen, when there is a terminal to show it in
+fn interactive(args: &Args) -> ExitCode {
+    use std::io::IsTerminal;
+    if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+        eprintln!("error: no number given (run in a terminal without arguments for the interactive screen; see --help)");
+        return ExitCode::from(2);
+    }
+    match tui::run(options_from(args)) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {}", e);
             ExitCode::FAILURE
