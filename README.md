@@ -17,7 +17,13 @@ Get the archive for your system from the [latest release](https://github.com/bal
 | macOS, Apple Silicon (M1 and later) | `factorization-<version>-aarch64-apple-darwin.tar.gz` |
 | macOS, Intel | `factorization-<version>-x86_64-apple-darwin.tar.gz` |
 
-Each archive holds the desktop app (`factorize-gui`, or `Factorization.app` on macOS) and the command-line tool (`factorize`). Nothing needs installing.
+Each archive holds the desktop app (`factorize-gui`, or `Factorization.app` on macOS) and the command-line tool (`factorize`). Nothing needs installing. The archive unpacks into a folder of its own, so on Linux and macOS:
+
+```bash
+tar xzf factorization-<version>-<platform>.tar.gz
+cd factorization-<version>-<platform>
+./factorize          # or ./factorize-gui
+```
 
 The programs are not code-signed, so the first start shows a warning:
 - **Windows**: SmartScreen says "Windows protected your PC". Click *More info*, then *Run anyway*.
