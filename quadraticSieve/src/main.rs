@@ -90,12 +90,11 @@ fn generate_factor_base(n: &BigInt, num_primes: usize) -> Vec<i64> {
 }
 
 fn is_quadratic_residue(n: &BigInt, p: i64) -> bool {
-    let p_big = BigInt::from(p);
-    
-    let exp = (&p_big - BigInt::one()) / BigInt::from(2i64); // (p - 1) / 2
-
-    // Euler's Criterion: n^((p-1)/2) ≡ 1 (mod p)
-    n.modpow(&exp, &p_big) == BigInt::one()
+    // Euler's criterion: n^((p-1)/2) = 1 (mod p). Reduce n mod p first so the
+    // exponentiation runs on machine integers, not BigInts (the factor base
+    // and the multiplier choice call this tens of thousands of times).
+    let r = mod_i64(n, p);
+    r != 0 && mod_exp(r, (p - 1) / 2, p) == 1
 }
 
 fn is_b_smooth(num: &BigInt, factor_base: &[i64]) -> bool {
