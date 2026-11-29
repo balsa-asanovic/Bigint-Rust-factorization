@@ -77,7 +77,10 @@ fn generate_factor_base(n: &BigInt, num_primes: usize) -> Vec<i64> {
 
     while factor_base.len() < num_primes {
         if is_prime(&(candidate as u32), None).probably() {
-            if is_quadratic_residue(n, candidate) {
+            // A prime dividing n (here: dividing the multiplier k of kn)
+            // divides g(x) at one root instead of two, but still belongs in
+            // the factor base
+            if is_quadratic_residue(n, candidate) || mod_i64(n, candidate) == 0 {
                 factor_base.push(candidate);
             }
         }
@@ -824,7 +827,9 @@ fn siqs_worker(shared: &SieveShared, done: &std::sync::atomic::AtomicBool, tx: s
             next_hit[i] = if roots.root1[i] == NO_ROOT {
                 [usize::MAX; 2]
             } else {
-                [first_hit(i, roots.root1[i]), first_hit(i, roots.root2[i])]
+                // A prime dividing the multiplier has a single root (t = 0)
+                let second = if roots.root2[i] == roots.root1[i] { usize::MAX } else { first_hit(i, roots.root2[i]) };
+                [first_hit(i, roots.root1[i]), second]
             };
         }
         for block_end in (SIEVE_BLOCK..len + SIEVE_BLOCK).step_by(SIEVE_BLOCK) {
@@ -1655,11 +1660,61 @@ struct Options {
     lp_multiplier: Option<u64>,
     /// Sieving threads (default: all logical CPUs)
     threads: Option<usize>,
+    /// Knuth-Schroeppel multiplier (default: chosen automatically; 1 = none)
+    multiplier: Option<u64>,
+}
+
+/// Knuth-Schroeppel multiplier: the small squarefree k for which sieving kn
+/// instead of n is expected to give the most smooth values.
+///
+/// For each k it scores the average log contribution of small primes to
+/// g(x) = (ax+b)^2 - kn, minus the cost of kn being k times larger
+/// (values grow by sqrt(k)): an odd prime p contributes 2 ln p / (p - 1) when
+/// kn is a square mod p (two roots), ln p / p when p | k (one root), and 0
+/// otherwise; 2 contributes 2 ln 2, ln 2 or ln 2 / 2 depending on kn mod 8.
+fn choose_multiplier(n: &BigInt) -> u64 {
+    const CANDIDATES: [u64; 46] = [
+        1, 2, 3, 5, 6, 7, 10, 11, 13, 14, 15, 17, 19, 21, 22, 23, 26, 29, 30, 31,
+        33, 34, 35, 37, 38, 39, 41, 42, 43, 46, 47, 51, 53, 55, 57, 58, 59, 61,
+        62, 65, 66, 67, 69, 70, 71, 73,
+    ];
+    let odd_primes: Vec<i64> = (3..2000i64).step_by(2).filter(|&c| is_prime(&(c as u32), None).probably()).collect();
+    let ln2 = std::f64::consts::LN_2;
+
+    let mut best = (f64::NEG_INFINITY, 1);
+    for &k in CANDIDATES.iter() {
+        let kn = n * k;
+        let mut score = -0.5 * (k as f64).ln();
+        score += match mod_i64(&kn, 8) {
+            1 => 2.0 * ln2,
+            5 => ln2,
+            3 | 7 => 0.5 * ln2,
+            _ => 0.5 * ln2, // kn even: 2 | k
+        };
+        for &p in &odd_primes {
+            let lnp = (p as f64).ln();
+            if k % p as u64 == 0 {
+                score += lnp / p as f64;
+            } else if is_quadratic_residue(&kn, p) {
+                score += 2.0 * lnp / (p - 1) as f64;
+            }
+        }
+        if score > best.0 {
+            best = (score, k);
+        }
+    }
+    best.1
 }
 
 /// Factors n.
 fn quadratic_sieve(n: BigInt, options: &Options) -> Option<(BigInt, BigInt)> {
     let reduce = options.reduce;
+    // Sieve kn for a small multiplier k; relations u^2 = v (mod kn) also hold
+    // mod n, and the square root step below works mod n
+    let multiplier = options.multiplier.unwrap_or_else(|| choose_multiplier(&n));
+    let original_n = n;
+    let n = &original_n * multiplier;
+    println!("Multiplier {}", multiplier);
     let (factor_base_size, sieve_range, lp_multiplier) = siqs_choose_parameters(&n);
     let factor_base_size = options.factor_base_size.unwrap_or(factor_base_size);
     let sieve_range = options.sieve_range.unwrap_or(sieve_range);
@@ -1719,7 +1774,7 @@ fn quadratic_sieve(n: BigInt, options: &Options) -> Option<(BigInt, BigInt)> {
         if dependency.is_empty() {
             continue;
         }
-        if let Some(factors) = find_factors_from_dependencies(&smooth_numbers, &factor_base, dependency, &n) {
+        if let Some(factors) = find_factors_from_dependencies(&smooth_numbers, &factor_base, dependency, &original_n) {
             println!("Square roots took {:?}", start.elapsed());
             println!("Found a factor after trying {} of {} dependencies", tried + 1, dependencies.len());
             result = Some(factors);
@@ -1737,11 +1792,12 @@ fn quadratic_sieve(n: BigInt, options: &Options) -> Option<(BigInt, BigInt)> {
 fn main() {
     use std::str::FromStr;
 
-    // Usage: quadraticSieve [--no-reduce] [--fb=N] [--m=N] [--lp=N] [--threads=N] [n]
+    // Usage: quadraticSieve [--no-reduce] [--fb=N] [--m=N] [--lp=N] [--threads=N] [--k=N] [n]
     //   --no-reduce  skip structured Gaussian elimination before the dense one
     //   --fb, --m    factor base size and sieve half-width M (default: by size of n)
     //   --lp         large prime multiplier (1 turns large primes off)
     //   --threads    sieving threads (default: all logical CPUs)
+    //   --k          Knuth-Schroeppel multiplier (default: chosen automatically)
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut options = Options { reduce: true, ..Default::default() };
     for arg in args.iter().filter(|a| a.starts_with("--")) {
@@ -1752,6 +1808,7 @@ fn main() {
             "--m" => options.sieve_range = Some(value.parse().expect("--m=N")),
             "--lp" => options.lp_multiplier = Some(value.parse().expect("--lp=N")),
             "--threads" => options.threads = Some(value.parse::<usize>().expect("--threads=N").max(1)),
+            "--k" => options.multiplier = Some(value.parse::<u64>().expect("--k=N").max(1)),
             _ => panic!("unknown option {}", arg),
         }
     }
