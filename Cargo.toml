@@ -1,0 +1,13 @@
+[workspace]
+members = ["core", "cli", "gui"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Balsa Asanovic"]
+repository = "https://github.com/balsa-asanovic/Bigint-Rust-factorization"
+
+[profile.release]
+codegen-units = 1

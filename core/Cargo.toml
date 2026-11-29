@@ -1,0 +1,15 @@
+[package]
+name = "factorization"
+description = "Integer factorization: trial division, Fermat, Pollard's rho and a self-initialising quadratic sieve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+num-bigint = "0.4.6"
+num-integer = "0.1"
+num-traits = "0.2"
+num-prime = { version = "0.4", features = ["big-int"] }
+rand = "0.8"
