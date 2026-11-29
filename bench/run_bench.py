@@ -1,14 +1,18 @@
 """Benchmark runner for the quadratic sieve.
 
-Runs the release binary on each number in numbers.txt, checks the factors,
-and appends one row per run to results.csv.
+Runs the quadratic sieve (`factorize -m qs`) on each number in numbers.txt,
+checks the factors, and appends one row per run to results.csv.
 
-Usage (from the quadraticSieve directory, after `cargo build --release`):
+Rows up to the "final" label were measured with the original single-crate
+quadraticSieve binary; later rows use the factorize CLI of the workspace.
+
+Usage (from the repository root, after `cargo build --release`):
     python bench/run_bench.py --label baseline
     python bench/run_bench.py --label u8-sieve --min-digits 40 --max-digits 70 --runs 3
     python bench/run_bench.py --label fb20k "--args=--fb=20000" --out sweep.csv
 
-The parser relies on these lines in the program's output; keep them stable:
+The parser relies on these lines in the output of `factorize -v` (stdout and
+stderr); keep them stable:
     "Sieving took <Duration>"
     "Gaussian took <Duration>"
     "Generated <N> smooth numbers"
@@ -26,7 +30,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 EXE = os.path.join(ROOT, "target", "release",
-                   "quadraticSieve.exe" if os.name == "nt" else "quadraticSieve")
+                   "factorize.exe" if os.name == "nt" else "factorize")
 
 UNITS = {"ns": 1e-9, "µs": 1e-6, "us": 1e-6, "ms": 1e-3, "s": 1.0}
 
@@ -51,12 +55,12 @@ def load_numbers():
 def run_one(n, timeout, extra_args):
     start = time.perf_counter()
     try:
-        proc = subprocess.run([EXE, *extra_args, str(n)], capture_output=True, text=True,
+        proc = subprocess.run([EXE, "-m", "qs", "-v", "-q", *extra_args, str(n)], capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         return {"status": "timeout", "total_s": time.perf_counter() - start}
     total = time.perf_counter() - start
-    out = proc.stdout
+    out = proc.stdout + proc.stderr
 
     res = {"total_s": total, "sieve_s": None, "linalg_s": None, "relations": None}
     if m := re.search(r"Sieving took (\S+)", out):

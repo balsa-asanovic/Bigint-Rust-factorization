@@ -3,6 +3,7 @@ name = "factorization"
 description = "Integer factorization: trial division, Fermat, Pollard's rho and a self-initialising quadratic sieve"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
