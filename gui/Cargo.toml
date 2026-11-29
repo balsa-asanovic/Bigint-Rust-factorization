@@ -10,5 +10,7 @@ repository.workspace = true
 [dependencies]
 factorization = { path = "../core" }
 num-bigint = "0.4.6"
+# Reads the clipboard for the number field's right-click Paste
+arboard = "3"
 # eframe defaults minus wgpu (OpenGL is lighter and runs on older machines)
 eframe = { version = "0.37", default-features = false, features = ["glow", "accesskit", "clipboard", "default_fonts", "links", "wayland", "x11"] }

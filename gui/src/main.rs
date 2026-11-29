@@ -226,6 +226,82 @@ fn panel<R>(ui: &mut egui::Ui, title: &str, border: Color32, note: Option<RichTe
     inner.inner
 }
 
+/// Right-click menu for the number field: Cut, Copy, Paste, Select all,
+/// Clear. egui text fields have no menu of their own; keyboard shortcuts
+/// work without one because the OS delivers them as events.
+fn number_menu(response: &egui::Response, input: &mut String) {
+    let id = response.id;
+    response.context_menu(|ui| {
+        let ctx = ui.ctx().clone();
+        let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
+        // The input is ASCII, so character indices are byte indices
+        let selection = state
+            .cursor
+            .char_range()
+            .map(|r| r.as_sorted_char_range())
+            .map(|r| r.start.0.min(input.len())..r.end.0.min(input.len()));
+        let selected = selection.clone().filter(|r| !r.is_empty());
+        let cursor = selection.map_or(input.len(), |r| r.end);
+        let place_cursor = |state: &mut egui::text_edit::TextEditState, at: usize| {
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
+        };
+
+        if ui.add_enabled(selected.is_some(), egui::Button::new("Cut")).clicked() {
+            let r = selected.clone().unwrap();
+            ctx.copy_text(input[r.clone()].to_string());
+            input.replace_range(r.clone(), "");
+            place_cursor(&mut state, r.start);
+            ui.close();
+        }
+        if ui.add_enabled(!input.is_empty(), egui::Button::new(if selected.is_some() { "Copy" } else { "Copy all" })).clicked() {
+            ctx.copy_text(selected.clone().map_or(input.clone(), |r| input[r].to_string()));
+            ui.close();
+        }
+        if ui.button("Paste").clicked() {
+            // egui can't read the clipboard on request, so ask the OS directly
+            if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                let text: String = text.chars().filter(|c| c.is_ascii_digit() || matches!(c, ' ' | ',' | '_')).collect();
+                let r = selected.clone().unwrap_or(cursor..cursor);
+                input.replace_range(r.clone(), &text);
+                place_cursor(&mut state, r.start + text.len());
+            }
+            ui.close();
+        }
+        ui.separator();
+        if ui.add_enabled(!input.is_empty(), egui::Button::new("Select all")).clicked() {
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(input.len()))));
+            ui.close();
+        }
+        if ui.add_enabled(!input.is_empty(), egui::Button::new("Clear")).clicked() {
+            input.clear();
+            place_cursor(&mut state, 0);
+            ui.close();
+        }
+        state.store(&ctx, id);
+        ctx.memory_mut(|m| m.request_focus(id));
+    });
+}
+
+/// Right-click menu for a result: copy the factors, the number or the product
+fn result_menu(response: &egui::Response, o: &Outcome) {
+    response.context_menu(|ui| {
+        if let Ok(factors) = &o.result {
+            if ui.button("Copy factors").clicked() {
+                ui.ctx().copy_text(factors.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(", "));
+                ui.close();
+            }
+            if ui.button("Copy as product").clicked() {
+                ui.ctx().copy_text(format!("{} = {}", o.n, product_parts(factors).join(" * ")));
+                ui.close();
+            }
+        }
+        if ui.button("Copy number").clicked() {
+            ui.ctx().copy_text(o.n.to_string());
+            ui.close();
+        }
+    });
+}
+
 impl App {
     fn method_index(&self) -> usize {
         Method::ALL.iter().position(|&m| m == self.method).unwrap_or(0)
@@ -350,6 +426,9 @@ impl App {
             let response = ui.add_enabled(!running, edit);
             if !running && !response.has_focus() && !ui.ctx().memory(|m| m.focused().is_some()) {
                 response.request_focus();
+            }
+            if !running {
+                number_menu(&response, &mut self.input);
             }
         });
         // Like the terminal UI, keep only digits and the separators the parser ignores
@@ -489,20 +568,23 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(fill).show(ui, |ui| {
                 for o in self.history.iter().rev() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(format!("{} =", o.n)).color(Color32::WHITE));
+                        let r = ui.label(RichText::new(format!("{} =", o.n)).color(Color32::WHITE));
+                        result_menu(&r, o);
                     });
                     ui.horizontal_wrapped(|ui| {
                         ui.add_space(14.0);
                         match &o.result {
                             Ok(factors) if factors.len() == 1 => {
-                                ui.label(RichText::new("prime").color(GOOD).strong());
+                                let r = ui.label(RichText::new("prime").color(GOOD).strong());
+                                result_menu(&r, o);
                             }
                             Ok(factors) => {
                                 for (k, part) in product_parts(factors).iter().enumerate() {
                                     if k > 0 {
                                         ui.label(RichText::new("×").color(DIM));
                                     }
-                                    ui.label(RichText::new(part).color(GOOD).strong());
+                                    let r = ui.label(RichText::new(part).color(GOOD).strong());
+                                    result_menu(&r, o);
                                 }
                             }
                             Err(Error::Cancelled) => {
