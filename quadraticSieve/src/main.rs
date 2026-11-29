@@ -423,6 +423,7 @@ fn extended_euclid(a: &BigInt, b: &BigInt) -> (BigInt, BigInt, BigInt) {
 /// of 65536. "Digits" here is log10(n), so a 70-digit n is at about 69.5.
 /// The rows at 69, 74 and 79 were tuned by sweeps (bench/sweep.csv); the
 /// optimum is flat, e.g. 15k-20k primes are within 2% of each other at 70 digits.
+/// With block sieving, M = 4 * 65536 is slightly better than 3 * 65536 there.
 const SIQS_PARAMETERS: &[(f64, usize, i64, u64)] = &[
     (30.0, 200, 65536, 64),
     (35.0, 300, 65536, 64),
@@ -435,10 +436,10 @@ const SIQS_PARAMETERS: &[(f64, usize, i64, u64)] = &[
     (53.0, 2000, 65536 * 3, 64),
     (57.0, 4000, 65536 * 3, 64),
     (61.0, 6000, 65536 * 3, 64),
-    (69.0, 15000, 65536 * 3, 64),
-    (74.0, 22000, 65536 * 3, 64),
-    (79.0, 40000, 65536 * 3, 64),
-    (88.0, 55000, 65536 * 3, 64),
+    (69.0, 15000, 65536 * 4, 64),
+    (74.0, 22000, 65536 * 4, 64),
+    (79.0, 40000, 65536 * 4, 64),
+    (88.0, 55000, 65536 * 4, 64),
     (94.0, 60000, 65536 * 9, 64),
     (100.0, 100000, 65536 * 9, 64),
 ];
@@ -997,7 +998,9 @@ fn siqs_worker(shared: &SieveShared, done: &std::sync::atomic::AtomicBool, tx: s
 /// base prime are kept in partial relations; 1 turns that off.
 /// `threads` sieving threads run independent polynomial families; this
 /// thread collects their relations, combines partials and stops them.
-fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64, lp_multiplier: u64, threads: usize) -> (Vec<(BigInt, BigInt, Exponents)>, Vec<BTreeSet<usize>>) {
+/// `slack`: how many bits below log2(M sqrt(n)) a sieve value may be and
+/// still be checked (default: 27 + log2(lp_multiplier); tuned at 70-75 digits).
+fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64, lp_multiplier: u64, threads: usize, slack: Option<u64>) -> (Vec<(BigInt, BigInt, Exponents)>, Vec<BTreeSet<usize>>) {
     let setup_start = Instant::now();
 
     let mut expected_relations = factor_base.len() + 100;
@@ -1022,7 +1025,7 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64, lp_multiplier: u64
     // It depends only on n and the interval, so compute it once. The slack
     // covers the unsieved small primes and rounding, plus room for a large
     // prime.
-    let slack = 25 + (lp_multiplier as f64).log2().round() as u64;
+    let slack = slack.unwrap_or(27 + (lp_multiplier as f64).log2().round() as u64);
     let limit: u8 = ((range * n.sqrt()).bits() - 1 - slack).min(u8::MAX as u64) as u8;
 
     // Primes up to 20 are not sieved (they contribute little and cost the
@@ -1759,6 +1762,8 @@ struct Options {
     threads: Option<usize>,
     /// Knuth-Schroeppel multiplier (default: chosen automatically; 1 = none)
     multiplier: Option<u64>,
+    /// Sieve threshold slack in bits (default: 27 + log2 of the large prime multiplier)
+    slack: Option<u64>,
 }
 
 /// Knuth-Schroeppel multiplier: the small squarefree k for which sieving kn
@@ -1825,7 +1830,7 @@ fn quadratic_sieve(n: BigInt, options: &Options) -> Option<(BigInt, BigInt)> {
 
     let start_sieve = Instant::now();
     // let (smooth_numbers, mut exponent_matrix, mut csr_matrix) = sieve_segment(&n, &factor_base, sieve_range);
-    let (smooth_numbers, csr_matrix) = siqs_sieve(&n, &factor_base, sieve_range, lp_multiplier, threads);
+    let (smooth_numbers, csr_matrix) = siqs_sieve(&n, &factor_base, sieve_range, lp_multiplier, threads, options.slack);
     println!("Sieving took {:?}", start_sieve.elapsed());
 
     if smooth_numbers.len() < factor_base.len() - 2 {
@@ -1889,12 +1894,13 @@ fn quadratic_sieve(n: BigInt, options: &Options) -> Option<(BigInt, BigInt)> {
 fn main() {
     use std::str::FromStr;
 
-    // Usage: quadraticSieve [--no-reduce] [--fb=N] [--m=N] [--lp=N] [--threads=N] [--k=N] [--no-simd] [n]
+    // Usage: quadraticSieve [--no-reduce] [--fb=N] [--m=N] [--lp=N] [--threads=N] [--k=N] [--slack=N] [--no-simd] [n]
     //   --no-reduce  skip structured Gaussian elimination before the dense one
     //   --fb, --m    factor base size and sieve half-width M (default: by size of n)
     //   --lp         large prime multiplier (1 turns large primes off)
     //   --threads    sieving threads (default: all logical CPUs)
     //   --k          Knuth-Schroeppel multiplier (default: chosen automatically)
+    //   --slack      sieve threshold slack in bits (default: 27 + log2 of --lp)
     //   --no-simd    don't use AVX2 even if the CPU has it
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut options = Options { reduce: true, ..Default::default() };
@@ -1906,6 +1912,7 @@ fn main() {
             "--m" => options.sieve_range = Some(value.parse().expect("--m=N")),
             "--lp" => options.lp_multiplier = Some(value.parse().expect("--lp=N")),
             "--threads" => options.threads = Some(value.parse::<usize>().expect("--threads=N").max(1)),
+            "--slack" => options.slack = Some(value.parse().expect("--slack=N")),
             "--no-simd" => USE_SIMD.store(false, std::sync::atomic::Ordering::Relaxed),
             "--k" => options.multiplier = Some(value.parse::<u64>().expect("--k=N").max(1)),
             _ => panic!("unknown option {}", arg),
