@@ -438,18 +438,20 @@ fn siqs_choose_parameters(n: &BigInt) -> (usize, i64, u64) {
 /// `factor_base.len()` (one past the last prime), so negative values of
 /// g(x) are valid relations instead of being discarded.
 ///
-/// `n` must be g(x) for the current polynomial and `roots` its sieve roots.
-/// A prime p divides g(x) exactly when x = root1 or root2 (mod p), or when
-/// p divides a (then p | b^2 - n, so p divides every g(x)). Only those primes
-/// are divided out, so the BigInt work is proportional to the number of prime
-/// factors, not to the size of the factor base.
+/// `n` must be g(x) for the current polynomial, x = j - range for array index
+/// j, and `roots` its sieve roots. A prime p divides g(x) exactly when
+/// x = root1 or root2 (mod p), that is when j mod p is the root's first
+/// position in the array, or when p divides a (then p | b^2 - n, so p
+/// divides every g(x)). Only those primes are divided out, so the BigInt work
+/// is proportional to the number of prime factors, not to the size of the
+/// factor base. j mod p uses `reciprocals` (see fastmod_u32), not a division.
 ///
 /// Also returns the cofactor left after dividing out the factor base: 1 for a
 /// full relation, or a single large prime for a partial one. Cofactors above
 /// `large_prime_bound` are rejected. The bound is below p_max^2, so such a
 /// cofactor is always prime: any prime factor of g(x) up to p_max is in the
 /// factor base (n is a square mod it), so the cofactor has no factor below p_max.
-fn siqs_trial_division(mut n: BigInt, factor_base: &[i64], roots: &SieveRoots, x: i64, large_prime_bound: u64) -> Option<(Exponents, BTreeSet<usize>, u64)> {
+fn siqs_trial_division(mut n: BigInt, factor_base: &[i64], roots: &SieveRoots, j: u32, range_mod: &[u32], reciprocals: &[u64], large_prime_bound: u64) -> Option<(Exponents, BTreeSet<usize>, u64)> {
 
     let sign_index = factor_base.len();
     let mut factor_exponents: Exponents = Vec::new();
@@ -473,8 +475,11 @@ fn siqs_trial_division(mut n: BigInt, factor_base: &[i64], roots: &SieveRoots, x
         let divides = if r1 == NO_ROOT {
             true
         } else {
-            let x_mod_p = x.rem_euclid(p) as u32;
-            x_mod_p == r1 || x_mod_p == roots.root2[i]
+            let pu = p as u32;
+            let j_mod_p = if j < pu { j } else { fastmod_u32(j, reciprocals[i], pu) };
+            // Position of root r in the array, mod p: (r + range) mod p
+            let position = |r: u32| { let s = r + range_mod[i]; if s >= pu { s - pu } else { s } };
+            j_mod_p == position(r1) || j_mod_p == position(roots.root2[i])
         };
         if !divides {
             continue;
@@ -490,7 +495,7 @@ fn siqs_trial_division(mut n: BigInt, factor_base: &[i64], roots: &SieveRoots, x
             n = quotient;
             exp += 1;
         }
-        debug_assert!(exp > 0, "root test said {} divides g({})", p, x);
+        debug_assert!(exp > 0, "root test said {} divides g(x) at index {}", p, j);
         factor_exponents.push((i as u32, exp));
         if exp % 2 != 0 {
             factor_indices.insert(i);
@@ -648,6 +653,15 @@ fn add_exponents(a: &Exponents, b: &Exponents) -> Exponents {
     out
 }
 
+/// a mod d for 32-bit a and d >= 2, given m = u64::MAX / d + 1: two
+/// multiplications instead of a division (Lemire, Kaser and Kurz, "Faster
+/// remainder by direct computation", 2019; exact for all 32-bit a and d).
+#[inline]
+fn fastmod_u32(a: u32, m: u64, d: u32) -> u32 {
+    let low = m.wrapping_mul(a as u64);
+    ((low as u128 * d as u128) >> 64) as u32
+}
+
 /// Marks a factor base prime that divides a, and is therefore not sieved
 const NO_ROOT: u32 = u32::MAX;
 
@@ -761,6 +775,8 @@ struct SieveShared<'a> {
     /// range mod p for each prime, so a root's first position in the array
     /// is found without a division
     range_mod: Vec<u32>,
+    /// u64::MAX / p + 1 for each prime, for fastmod_u32
+    reciprocals: Vec<u64>,
 }
 
 /// A relation found by a sieving thread: u, v = g(x) with u^2 = v (mod n),
@@ -881,9 +897,10 @@ fn siqs_worker(shared: &SieveShared, done: &std::sync::atomic::AtomicBool, tx: s
                 }
                 profile.candidates += 1;
                 let _timer = AddElapsed(&mut profile.check_time, Instant::now());
-                let x = (block * 64 + k) as i64 - range;
+                let j = block * 64 + k;
+                let x = j as i64 - range;
                 let gx = eval_poly(&g.coefficients, x);
-                if let Some((exponents, indices, cofactor)) = siqs_trial_division(gx.clone(), factor_base, &roots, x, shared.large_prime_bound) {
+                if let Some((exponents, indices, cofactor)) = siqs_trial_division(gx.clone(), factor_base, &roots, j as u32, range_mod, &shared.reciprocals, shared.large_prime_bound) {
                     let u = eval_poly(&h.coefficients, x);
                     // v = g(x) may be negative, so compare canonical residues
                     assert!((&u * &u).mod_floor(n) == gx.mod_floor(n));
@@ -938,7 +955,8 @@ fn siqs_sieve(n: &BigInt, factor_base: &Vec<i64>, range: i64, lp_multiplier: u64
     let small_end = factor_base.partition_point(|&p| (p as usize) < SIEVE_BLOCK).max(first_sieved);
 
     let range_mod: Vec<u32> = factor_base.iter().map(|&p| (range % p) as u32).collect();
-    let shared = SieveShared { n, factor_base, mod_squares, logs, limit, range, large_prime_bound, first_sieved, small_end, range_mod };
+    let reciprocals: Vec<u64> = factor_base.iter().map(|&p| u64::MAX / p as u64 + 1).collect();
+    let shared = SieveShared { n, factor_base, mod_squares, logs, limit, range, large_prime_bound, first_sieved, small_end, range_mod, reciprocals };
 
     let mut smooth_numbers = Vec::new();
     let mut csr_matrix: Vec<BTreeSet<usize>> = Vec::new();
