@@ -4,7 +4,60 @@ This repository contains the practical implementations of various integer factor
 
 The main part is the **quadratic sieve**, a self-initialising multiple-polynomial implementation (SIQS) that factors an 80-digit semiprime in a little over two minutes on a four-core desktop CPU. It is described in detail [below](#quadratic-sieve).
 
+All methods are available as a desktop app and as a command-line tool, for Windows, Linux and macOS.
+
+## Download
+
+Get the archive for your system from the [latest release](https://github.com/balsa-asanovic/Bigint-Rust-factorization/releases/latest):
+
+| System | Archive |
+|---|---|
+| Windows (64-bit) | `factorization-<version>-x86_64-pc-windows-msvc.zip` |
+| Linux (64-bit) | `factorization-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| macOS, Apple Silicon (M1 and later) | `factorization-<version>-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `factorization-<version>-x86_64-apple-darwin.tar.gz` |
+
+Each archive holds the desktop app (`factorize-gui`, or `Factorization.app` on macOS) and the command-line tool (`factorize`). Nothing needs installing.
+
+The programs are not code-signed, so the first start shows a warning:
+- **Windows**: SmartScreen says "Windows protected your PC". Click *More info*, then *Run anyway*.
+- **macOS**: "cannot be opened because the developer cannot be verified". Right-click the app, choose *Open*, then *Open* again. Or remove the quarantine flag in Terminal: `xattr -dr com.apple.quarantine Factorization.app factorize`.
+
+### Desktop app
+
+Enter a number, pick a method and press **Factor**. The progress bar shows how far the run is and roughly how long is left; for Fermat's method and Pollard's rho the time needed can't be known in advance, so they show an iteration count instead. **Cancel** stops a run at any point.
+
+### Command line
+
+```bash
+factorize 1000000016000000063
+factorize -m qs 1376829625845551753637333535739511306397
+factorize --help
+```
+
+```
+1376829625845551753637333535739511306397 = 18743702525797846061 * 73455584559697097777
+Factors: 18743702525797846061, 73455584559697097777
+Time: 0.064 s (Quadratic sieve)
+```
+
+| Option | Meaning |
+|---|---|
+| `-m`, `--method` | `auto` (default), `trial`, `fermat`, `rho`, `brent` or `qs` |
+| `-t`, `--threads` | threads for Pollard-Brent and the quadratic sieve (default: all CPUs) |
+| `-v`, `--verbose` | print details: quadratic sieve parameters, timings |
+| `-q`, `--quiet` | no progress bar |
+| `--no-simd` | don't use AVX2 even if the CPU has it |
+
+The progress bar goes to stderr and the result to stdout, so `factorize N > result.txt` keeps only the result. Ctrl-C cancels a run.
+
 ## Implemented Methods
+
+Every method returns the complete prime factorization: it splits the number, tests each part for primality, and repeats on the composite parts.
+
+### Auto
+- Divides out primes below 10,000, then uses Pollard-Brent, then the quadratic sieve for what is left
+- The best choice when you just want the factors
 
 ### 1. Trial Division
 - Basic factorization method testing divisibility up to the square root
@@ -17,8 +70,7 @@ The main part is the **quadratic sieve**, a self-initialising multiple-polynomia
 
 ### 3. Pollard's Rho Algorithm
 - Probabilistic factorization method, effective for numbers with small prime factors
-- Includes both Floyd's cycle finding and Brent's variant
-- `pollardRhoParallel` runs several Brent walks with different polynomials in parallel threads
+- Two variants: Floyd's cycle finding, and Brent's, which runs several walks in parallel threads
 
 ### 4. Quadratic Sieve
 - The fastest general-purpose method here, for numbers of roughly 40 to 100 digits
@@ -52,7 +104,7 @@ The quadratic sieve looks for many congruences u² ≡ v (mod n) where v factors
 
 ### Results
 
-Balanced semiprimes (two primes of equal size, from [`quadraticSieve/bench/numbers.txt`](quadraticSieve/bench/numbers.txt)), on an Intel Core i5-4670K (Haswell, 4 cores, 3.4 GHz) under Windows 11, release build, 4 threads. Times are averages of 3 runs for 40–70 digits and single runs for 75 and 80 digits.
+Balanced semiprimes (two primes of equal size, from [`bench/numbers.txt`](bench/numbers.txt)), on an Intel Core i5-4670K (Haswell, 4 cores, 3.4 GHz) under Windows 11, release build, 4 threads. Times are averages of 3 runs for 40–70 digits and single runs for 75 and 80 digits.
 
 | Digits | Factor base | Sieve interval M | Multiplier k | Relations | Sieving | Linear algebra | Total |
 |---:|---:|---:|---:|---:|---:|---:|---:|
@@ -68,7 +120,7 @@ Balanced semiprimes (two primes of equal size, from [`quadraticSieve/bench/numbe
 
 ### Optimization history
 
-How each step changed the total time, measured with the same harness on the same machine (each row is one or a few commits; all raw runs are in [`bench/results.csv`](quadraticSieve/bench/results.csv)). The original version was only measured up to 55 digits, as larger inputs took too long.
+How each step changed the total time, measured with the same harness on the same machine (each row is one or a few commits; all raw runs are in [`bench/results.csv`](bench/results.csv)). The original version was only measured up to 55 digits, as larger inputs took too long.
 
 | Step | 40 digits | 55 digits | 70 digits | 80 digits |
 |---|---:|---:|---:|---:|
@@ -90,32 +142,25 @@ Linear algebra alone went from 974–1282 s at 75–80 digits (dense elimination
 
 Some things were tried and not kept: a bucket sieve for large primes (8% faster on one thread, 10–15% slower on four), and AVX2 for the root updates, which is used when the CPU supports it but makes no measurable difference now that root updates are about 1% of the time.
 
-### Usage
+### Tuning options
 
-```bash
-cd quadraticSieve
-cargo build --release
-./target/release/quadraticSieve [options] [n]
-```
-
-Without `n` it factors a built-in 80-digit example. Options (mainly for experiments):
+The quadratic sieve chooses its parameters from a table by the size of n. These `factorize` options override them, mainly for experiments:
 
 | Option | Meaning |
 |---|---|
-| `--threads=N` | sieving threads (default: all logical CPUs) |
-| `--fb=N`, `--m=N` | factor base size and sieve half-width M (default: from a table by size of n) |
-| `--lp=N` | large prime bound as a multiple of the largest factor base prime (1 = off) |
-| `--k=N` | Knuth–Schroeppel multiplier (default: chosen automatically, 1 = none) |
-| `--slack=N` | sieve threshold slack in bits |
+| `--fb N` | factor base size |
+| `--sieve-range M` | sieve half-width M |
+| `--lp N` | large prime bound as a multiple of the largest factor base prime (1 = off) |
+| `-k`, `--multiplier K` | Knuth–Schroeppel multiplier (default: chosen automatically, 1 = none) |
+| `--slack BITS` | sieve threshold slack in bits |
 | `--no-reduce` | skip structured Gaussian elimination |
-| `--no-simd` | don't use AVX2 even if the CPU has it |
 
 ### Benchmarking
 
-[`quadraticSieve/bench/run_bench.py`](quadraticSieve/bench/run_bench.py) runs the binary on the numbers in `bench/numbers.txt`, checks the factors and appends the timings to `bench/results.csv`:
+[`bench/run_bench.py`](bench/run_bench.py) runs `factorize -m qs` on the numbers in `bench/numbers.txt`, checks the factors and appends the timings to `bench/results.csv`:
 
 ```bash
-cd quadraticSieve
+cargo build --release
 python bench/run_bench.py --label my-change --min-digits 40 --max-digits 70 --runs 3
 python bench/run_bench.py --label fb20k "--args=--fb=20000" --out sweep.csv
 ```
@@ -131,10 +176,22 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
 ### Building
-Each method is a separate Cargo project. Build and run one from its directory, for example:
 ```bash
-cd quadraticSieve
-cargo build --release
+cargo build --release    # target/release/factorize and target/release/factorize-gui
+cargo test --release
+```
+
+On Linux the desktop app needs the usual X11/Wayland development packages, e.g. on Debian/Ubuntu:
+```bash
+sudo apt-get install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgl1-mesa-dev
+```
+
+### Releases
+
+Pushing a version tag builds both programs for every platform and publishes them as a GitHub Release ([`.github/workflows/release.yml`](.github/workflows/release.yml)):
+```bash
+git tag v1.0.0
+git push origin v1.0.0
 ```
 
 ## Performance Comparison
@@ -148,13 +205,19 @@ cargo build --release
 
 ## Project Structure
 ```
-trialDivision/          trial division
-fermatsFactorization/   Fermat's method
-pollardRho/             Pollard's rho (Floyd and Brent)
-pollardRhoParallel/     parallel Pollard-Brent
-quadraticSieve/         self-initialising quadratic sieve
-├── src/main.rs
-└── bench/              benchmark numbers, runner and results
+core/                   the factorization library, shared by both programs
+├── src/trial.rs        trial division
+├── src/fermat.rs       Fermat's method
+├── src/rho.rs          Pollard's rho (Floyd, and parallel Brent)
+├── src/qs/             self-initialising quadratic sieve
+│   ├── params.rs       parameter table, multiplier, factor base
+│   ├── sieve.rs        polynomials, sieving, trial division of candidates
+│   ├── linalg.rs       structured and dense Gaussian elimination, square root
+│   └── arith.rs        number theory helpers
+└── tests/              tests of every method
+cli/                    factorize, the command-line tool
+gui/                    factorize-gui, the desktop app
+bench/                  benchmark numbers, runner and results
 ```
 
 ## Academic Context
